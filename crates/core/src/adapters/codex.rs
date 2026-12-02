@@ -339,15 +339,21 @@ pub fn codex_processes_in(sys: &dyn System, procs: &[ProcInfo], homes: &Homes) -
         .collect()
 }
 
+/// The processes that use either Codex home now: the ChatGPT app and any `codex` that reads one of them.
+pub fn busy_pids(sys: &dyn System, paths: &Paths) -> Result<Vec<u32>> {
+    let homes = Homes::new(paths);
+    let procs = sys.processes()?;
+    let mut busy: Vec<u32> = bundle_pids(&procs, &CHATGPT);
+    busy.extend(codex_processes(sys, &homes)?.into_iter().filter(|p| p.home == homes.primary || p.home == homes.shallow).map(|p| p.pid));
+    busy.sort_unstable();
+    busy.dedup();
+    Ok(busy)
+}
+
 /// Run `repair` after checking that nothing uses either home. With `dry_run` it only reports.
 pub fn repair(sys: &dyn System, paths: &Paths, dry_run: bool) -> Result<RepairReport> {
     if !dry_run {
-        let homes = Homes::new(paths);
-        let procs = sys.processes()?;
-        let mut busy: Vec<u32> = bundle_pids(&procs, &CHATGPT);
-        busy.extend(codex_processes(sys, &homes)?.into_iter().filter(|p| p.home == homes.primary || p.home == homes.shallow).map(|p| p.pid));
-        busy.sort_unstable();
-        busy.dedup();
+        let busy = busy_pids(sys, paths)?;
         if !busy.is_empty() {
             return Err(Error::Invalid(format!(
                 "Codex is running (pids {}). `repair` only runs while no Codex process or ChatGPT app uses either home; quit them and run it again",
@@ -362,7 +368,7 @@ pub fn repair(sys: &dyn System, paths: &Paths, dry_run: bool) -> Result<RepairRe
 // shell-init
 // ---------------------------------------------------------------------------------------------
 
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -590,6 +596,10 @@ pub fn doctor_checks(env: &Env) -> Vec<Check> {
             }
             Err(e) => out.push(check(Level::Fail, "shallow home", e.to_string())),
         }
+    }
+
+    if let Some(c) = config.as_ref().and_then(|cfg| crate::codex_shim::doctor_check(env.paths, cfg)) {
+        out.push(c);
     }
 
     let app = plist_version(CHATGPT.bundle_path);

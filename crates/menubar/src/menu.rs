@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use agent_switch_core::config::{Account, Binding, CodexCliMode, Config, Provider, SurfaceKind};
 use agent_switch_core::policy;
-use agent_switch_core::state::{State, UsageRecord, UsageState, REASON_SWITCH_NEEDED};
+use agent_switch_core::state::{Health, HealthStatus, State, UsageRecord, UsageState, REASON_SWITCH_NEEDED};
 use muda::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::login_item::LoginStatus;
@@ -40,6 +40,9 @@ pub enum Action {
     ForceRelaunch { kind: SurfaceKind, account: Option<String>, titles: String },
     /// Open Claude on the profile of its bound account.
     OpenClaude,
+    /// Make the default folder (what the Dock and Spotlight open) a link to the bound account's profile, like
+    /// `agent-switch default-link enable`. It quits Claude, so the UI thread asks for confirmation first.
+    EnableDefaultLink,
     /// Open Terminal on the `agent-switch add` command of a provider, to sign in a new account.
     AddAccount(Provider),
     /// Open Terminal on `agent-switch add claude-desktop <account>`, to register the Claude Desktop profile
@@ -53,6 +56,9 @@ pub enum Action {
     LogOut(String),
     /// Answer a pending switch-needed event, like the notification button does.
     Relaunch { kind: SurfaceKind, event_id: String },
+    /// Check that a surface really runs on its account and repair it when it does not. This is the click
+    /// on a "Use for ..." item that is already checked.
+    Verify(SurfaceKind),
     SetLoginItem(bool),
     Quit,
 }
@@ -204,6 +210,41 @@ impl Entry {
     fn choice(text: impl Into<String>, checked: bool, action: Action) -> Entry {
         Entry::Item { text: text.into(), action: (!checked).then_some(action), checked: Some(checked), enabled: true }
     }
+
+    /// The "Use for ..." item of `kind`. Clicking it while it is unchecked makes `pick`. Clicking it while it
+    /// is checked checks the surface again. A surface with an unresolved problem shows it in place of the
+    /// check mark, because the check would claim more than is true.
+    fn pick(text: &str, kind: SurfaceKind, checked: bool, health: Option<&Health>, pick: Action) -> Entry {
+        match (checked, health) {
+            (true, Some(h)) => Entry::Item { text: format!("{text} ({})", health_mark(h)), action: Some(Action::Verify(kind)), checked: Some(false), enabled: true },
+            (true, None) => Entry::Item { text: text.into(), action: Some(Action::Verify(kind)), checked: Some(true), enabled: true },
+            (false, _) => Entry::choice(text, false, pick),
+        }
+    }
+}
+
+/// The short form of a problem, for a menu item.
+fn health_mark(health: &Health) -> &'static str {
+    match health.status {
+        HealthStatus::Repairing => "\u{26A0} repairing\u{2026}",
+        HealthStatus::NeedsSignIn => "\u{26A0} needs sign-in",
+        HealthStatus::NeedsAttention => "\u{26A0} needs attention",
+    }
+}
+
+/// One disabled line per surface of the provider that has an unresolved problem, then a separator.
+fn health_lines(state: &State, kinds: &[SurfaceKind]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = kinds
+        .iter()
+        .filter_map(|kind| {
+            let h = state.health.get(kind)?;
+            Some(Entry::disabled(clean_to(&format!("{}: {} - {}", surface_name(*kind), health_mark(h), h.detail), MAX_NOTICE_CHARS)))
+        })
+        .collect();
+    if !out.is_empty() {
+        out.push(Entry::Separator);
+    }
+    out
 }
 
 /// How long a refused switch can still be forced from the menu.
@@ -257,6 +298,8 @@ pub struct Ctx {
     /// Accounts that have a registered Claude Desktop profile, or that the app's own folder is signed in as
     /// (the switch registers it). Without either, "Use for Desktop" cannot work.
     pub desktop_profiles: HashSet<String>,
+    /// The Claude default folder is a managed link to the bound account's profile (the registry's `link`).
+    pub desktop_link: bool,
 }
 
 /// Whether the tray menu must be rebuilt. A click forces it: the native check item flips by itself when
@@ -335,22 +378,31 @@ fn account_entry(state: &State, account: &Account, surfaces: (SurfaceKind, Optio
     let (cli_current, app_current) = currents;
     let rec = state.usage.get(id);
     let usage = usage(rec, now, threshold);
-    let mut children = vec![Entry::choice("Use for CLI", cli_current == Some(id), Action::Bind(cli, Binding::Account(id.to_string())))];
+    let (cli_on, app_on) = (cli_current == Some(id), app_current == Some(id));
+    let cli_health = cli_on.then(|| state.health.get(&cli)).flatten();
+    let mut app_health = None;
+    let mut children = vec![Entry::pick("Use for CLI", cli, cli_on, cli_health, Action::Bind(cli, Binding::Account(id.to_string())))];
     if let Some(app) = app {
-        let on = app_current == Some(id);
+        let on = app_on;
+        app_health = on.then(|| state.health.get(&app)).flatten();
         if app == SurfaceKind::ClaudeDesktop && !desktop_profiles.contains(id) {
             // The switch would fail for want of a profile, so offer the setup instead.
             children.push(Entry::item("Set up for Desktop…", Action::SetUpDesktop(id.to_string())));
         } else {
-        // Clicking it quits and reopens the app, so the row says so unless the app already uses the account.
-        children.push(Entry::choice(format!("Use for Desktop{}", if on { "" } else { RELAUNCH_SUFFIX }), on, Action::SwitchApp(app, id.to_string())));
+            // Clicking it quits and reopens the app, so the row says so unless the app already uses the account.
+            children.push(Entry::pick(&format!("Use for Desktop{}", if on { "" } else { RELAUNCH_SUFFIX }), app, on, app_health, Action::SwitchApp(app, id.to_string())));
         }
     }
     children.push(Entry::Separator);
     children.extend(info_lines(rec, &usage, now));
     children.push(Entry::Separator);
     children.push(Entry::item("Log out", Action::LogOut(id.to_string())));
-    Entry::Account(AccountRow { cli: cli_current == Some(id), app: app_current == Some(id), name: account_name(account), usage, children })
+    // The row says so when a surface that uses the account does not really run on it.
+    let mut name = account_name(account);
+    if cli_health.is_some() || app_health.is_some() {
+        name.push_str(" \u{26A0}");
+    }
+    Entry::Account(AccountRow { cli: cli_on, app: app_on, name, usage, children })
 }
 
 /// The usage of an account in words, as disabled lines: each window with its reset time, then the age of the
@@ -416,9 +468,12 @@ fn surface_entries(config: &Config, kind: SurfaceKind, current: Option<&str>) ->
 }
 
 /// The submenu of a provider: both surfaces' settings and, for a desktop app, relaunching it.
-fn provider_entry(config: &Config, provider: Provider, currents: (Option<&str>, Option<&str>)) -> Entry {
+/// `desktop_link` is whether the Claude default folder is already a link to the bound account's profile.
+fn provider_entry(config: &Config, state: &State, provider: Provider, currents: (Option<&str>, Option<&str>), desktop_link: bool) -> Entry {
     let (cli, app) = surfaces(provider);
-    let mut entries = surface_entries(config, cli, currents.0);
+    let kinds: Vec<SurfaceKind> = std::iter::once(cli).chain(app).collect();
+    let mut entries = health_lines(state, &kinds);
+    entries.extend(surface_entries(config, cli, currents.0));
     if let Some(app) = app {
         entries.push(Entry::Separator);
         entries.extend(surface_entries(config, app, currents.1));
@@ -427,6 +482,10 @@ fn provider_entry(config: &Config, provider: Provider, currents: (Option<&str>, 
             SurfaceKind::ClaudeDesktop => {
                 entries.push(app_row(config, app, "Relaunch Claude", Action::RelaunchApp(app)));
                 entries.push(app_row(config, app, "Open Claude (bound profile)", Action::OpenClaude));
+                // A Dock or Spotlight launch opens the default folder, not the bound account's profile.
+                if !desktop_link && config.surfaces.get(app).account_id().is_some() {
+                    entries.push(Entry::item("Make Dock open the bound account…", Action::EnableDefaultLink));
+                }
             }
             _ => entries.push(app_row(config, app, "Relaunch ChatGPT", Action::RelaunchApp(app))),
         }
@@ -520,6 +579,16 @@ pub fn log_out_detail(label: &str, keeps_folder: bool) -> String {
     }
 }
 
+/// The detail of the dialog that asks before the Claude default folder becomes a link. `label` is the
+/// account the link will point at.
+pub fn enable_default_link_detail(label: &str) -> String {
+    format!(
+        "Claude quits now. Its default data folder, which the Dock and Spotlight open, is backed up and checked, then replaced by a link to the profile of {label}. \
+         The folder itself is kept, not deleted: it moves into agent-switch's folder, as the profile of the account that owns it or parked when none does. \
+         `agent-switch default-link disable` puts it back."
+    )
+}
+
 /// The whole menu.
 pub fn build(config: &Config, state: &State, ctx: &Ctx) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -557,7 +626,7 @@ pub fn build(config: &Config, state: &State, ctx: &Ctx) -> Vec<Entry> {
             _ => policy::current_account(config, state, app),
         });
         let currents = (cli_current.as_deref(), app_current.as_deref());
-        out.push(provider_entry(config, provider, currents));
+        out.push(provider_entry(config, state, provider, currents, ctx.desktop_link));
         for account in accounts {
             out.push(account_entry(state, account, (cli, app), currents, config.auto.threshold, ctx.now, &ctx.desktop_profiles));
         }
@@ -729,7 +798,7 @@ mod tests {
     }
 
     fn ctx() -> Ctx {
-        Ctx { now: NOW, login: LoginStatus::Disabled, watcher_running: true, force_offer: None, switching: None, desktop_profiles: ["personal".to_string(), "team".to_string()].into() }
+        Ctx { now: NOW, login: LoginStatus::Disabled, watcher_running: true, force_offer: None, switching: None, desktop_profiles: ["personal".to_string(), "team".to_string()].into(), desktop_link: false }
     }
 
     fn find_row<'a>(entries: &'a [Entry], name: &str) -> &'a AccountRow {
@@ -787,7 +856,7 @@ mod tests {
         let personal = &find_row(&menu, "Personal").children;
         assert_eq!(personal[1], Entry::item("Set up for Desktop…", Action::SetUpDesktop("personal".into())));
         let team = &find_row(&menu, "Team").children;
-        assert_eq!(team[1], Entry::Item { text: "Use for Desktop".into(), action: None, checked: Some(true), enabled: true }, "a profiled account keeps its switch");
+        assert_eq!(team[1], Entry::Item { text: "Use for Desktop".into(), action: Some(Action::Verify(SurfaceKind::ClaudeDesktop)), checked: Some(true), enabled: true }, "a profiled account keeps its switch");
         let other = build(&c, &State::default(), &Ctx { desktop_profiles: HashSet::new(), ..ctx() });
         let oa = &find_row(&other, "OpenAI Personal").children;
         assert!(matches!(&oa[1], Entry::Item { action: Some(Action::SwitchApp(SurfaceKind::ChatgptDesktop, _)), .. }), "ChatGPT Desktop rows are unchanged: {oa:?}");
@@ -805,7 +874,7 @@ mod tests {
         let menu = build(&c, &s, &ctx());
 
         let personal = &find_row(&menu, "Personal").children;
-        assert_eq!(personal[0], Entry::Item { text: "Use for CLI".into(), action: None, checked: Some(true), enabled: true }, "the current account does nothing");
+        assert_eq!(personal[0], Entry::Item { text: "Use for CLI".into(), action: Some(Action::Verify(SurfaceKind::ClaudeCli)), checked: Some(true), enabled: true }, "the current account checks the surface again");
         assert_eq!(personal[1], Entry::choice("Use for Desktop (relaunches)", false, Action::SwitchApp(SurfaceKind::ClaudeDesktop, "personal".into())));
         assert_eq!(personal[2], Entry::Separator);
         assert_eq!(personal[3], Entry::disabled("5h: 32% used, resets in 2h 10m"));
@@ -815,7 +884,7 @@ mod tests {
 
         let team = &find_row(&menu, "Team").children;
         assert_eq!(team[0], Entry::choice("Use for CLI", false, Action::Bind(SurfaceKind::ClaudeCli, Binding::Account("team".into()))));
-        assert_eq!(team[1], Entry::Item { text: "Use for Desktop".into(), action: None, checked: Some(true), enabled: true });
+        assert_eq!(team[1], Entry::Item { text: "Use for Desktop".into(), action: Some(Action::Verify(SurfaceKind::ClaudeDesktop)), checked: Some(true), enabled: true });
         assert_eq!(team[3..5], [Entry::disabled("no reading yet"), Entry::Separator], "no reading: only the note");
 
         // A window that already reset has no reset time; a failed reading shows only its note.
@@ -871,9 +940,36 @@ Claude >
   --------
   Relaunch Claude
   Open Claude (bound profile)
+  Make Dock open the bound account…
 ";
         assert!(text.starts_with(claude), "{text}");
         assert!(!text.contains("Options"), "{text}");
+    }
+
+    #[test]
+    fn the_dock_link_item_shows_only_while_claude_desktop_is_bound_and_the_link_is_off() {
+        let make = Entry::item("Make Dock open the bound account…", Action::EnableDefaultLink);
+        let claude_items = |c: &Config, ctx: &Ctx| match build(c, &State::default(), ctx).into_iter().find(|e| matches!(e, Entry::Submenu { text, .. } if text == "Claude")) {
+            Some(Entry::Submenu { entries, .. }) => entries,
+            other => panic!("no Claude submenu: {other:?}"),
+        };
+        let c = config(); // Claude Desktop is bound to Team
+        assert!(claude_items(&c, &ctx()).contains(&make), "bound, link off");
+        assert!(!claude_items(&c, &Ctx { desktop_link: true, ..ctx() }).contains(&make), "link on: nothing to offer");
+        let mut unbound = c.clone();
+        unbound.bind(SurfaceKind::ClaudeDesktop, Binding::Unmanaged).unwrap();
+        let items = claude_items(&unbound, &ctx());
+        assert!(!items.contains(&make) && !items.iter().any(|e| matches!(e, Entry::Item { text, .. } if text.contains("Dock"))), "unbound: {items:?}");
+        let text = to_text(&build(&c, &State::default(), &Ctx { desktop_link: true, ..ctx() }));
+        assert!(!text.contains("Make Dock open"), "{text}");
+        let chatgpt = to_text(&build(&c, &State::default(), &ctx()));
+        assert_eq!(chatgpt.matches("Make Dock open").count(), 1, "only the Claude submenu has it: {chatgpt}");
+    }
+
+    #[test]
+    fn the_dock_link_dialog_names_the_account_and_the_way_back() {
+        let detail = enable_default_link_detail("Team");
+        assert!(detail.contains("Claude quits now") && detail.contains("profile of Team") && detail.contains("not deleted") && detail.contains("account that owns it") && detail.contains("default-link disable"), "{detail}");
     }
 
     #[test]
@@ -1093,6 +1189,61 @@ Claude >
         assert_eq!(desktop_checked(&menu, "OpenAI Work"), (true, true));
         assert_eq!(desktop_checked(&menu, "OpenAI Personal"), (false, false));
         assert_eq!(desktop_checked(&menu, "Team"), (true, true), "the Claude row is untouched");
+    }
+
+    fn health(status: HealthStatus, detail: &str) -> Health {
+        Health { status, detail: detail.into(), since: NOW, failures: 0, retry_at: NOW, escalated: false, waiting_since: None, wait_announced: false, account: None }
+    }
+
+    #[test]
+    fn a_checked_item_checks_the_surface_again_and_an_unchecked_one_still_switches() {
+        let c = config(); // Claude CLI is bound to Personal, Claude Desktop to Team
+        let menu = build(&c, &State::default(), &ctx());
+        let cli = SurfaceKind::ClaudeCli;
+        let desktop = SurfaceKind::ClaudeDesktop;
+        let item = |name: &str, i: usize| find_row(&menu, name).children[i].clone();
+        assert_eq!(item("Personal", 0), Entry::Item { text: "Use for CLI".into(), action: Some(Action::Verify(cli)), checked: Some(true), enabled: true });
+        assert_eq!(item("Team", 0), Entry::choice("Use for CLI", false, Action::Bind(cli, Binding::Account("team".into()))));
+        assert_eq!(item("Team", 1), Entry::Item { text: "Use for Desktop".into(), action: Some(Action::Verify(desktop)), checked: Some(true), enabled: true });
+        assert_eq!(item("Personal", 1), Entry::choice("Use for Desktop (relaunches)", false, Action::SwitchApp(desktop, "personal".into())));
+        assert_eq!(switch_target(&Action::Verify(cli)), None, "a check is not a switch, so the menu shows no switch in progress");
+    }
+
+    #[test]
+    fn a_surface_with_an_unresolved_problem_shows_it_instead_of_a_plain_check() {
+        let c = config();
+        let mut s = State::default();
+        s.health.insert(SurfaceKind::ClaudeCli, health(HealthStatus::Repairing, "the login is on another account"));
+        s.health.insert(SurfaceKind::ClaudeDesktop, health(HealthStatus::NeedsSignIn, "Team is signed out"));
+        let menu = build(&c, &s, &ctx());
+
+        let personal = find_row(&menu, "Personal \u{26A0}");
+        assert_eq!(
+            personal.children[0],
+            Entry::Item { text: "Use for CLI (\u{26A0} repairing\u{2026})".into(), action: Some(Action::Verify(SurfaceKind::ClaudeCli)), checked: Some(false), enabled: true }
+        );
+        let team = find_row(&menu, "Team \u{26A0}");
+        assert_eq!(
+            team.children[1],
+            Entry::Item { text: "Use for Desktop (\u{26A0} needs sign-in)".into(), action: Some(Action::Verify(SurfaceKind::ClaudeDesktop)), checked: Some(false), enabled: true }
+        );
+        // Only the account that the surface should be on carries the marker.
+        assert_eq!(find_row(&menu, "Team \u{26A0}").children[0], Entry::choice("Use for CLI", false, Action::Bind(SurfaceKind::ClaudeCli, Binding::Account("team".into()))));
+
+        // The provider submenu says what differs, above the settings.
+        let claude = submenu_of(&menu, "Claude");
+        assert_eq!(claude[0], Entry::disabled("Claude CLI: \u{26A0} repairing\u{2026} - the login is on another account"));
+        assert_eq!(claude[1], Entry::disabled("Claude Desktop: \u{26A0} needs sign-in - Team is signed out"));
+        assert_eq!(claude[2], Entry::Separator);
+        assert!(to_text(&menu).contains("Personal \u{26A0}"), "the plain form of the row carries the marker too");
+
+        // A surface without a problem, and an unmanaged one, show no marker.
+        let clean = build(&c, &State::default(), &ctx());
+        assert!(!to_text(&clean).contains('\u{26A0}'));
+        let mut other = State::default();
+        other.health.insert(SurfaceKind::CodexCli, health(HealthStatus::NeedsAttention, "x"));
+        let menu = build(&c, &other, &ctx());
+        assert_eq!(find_row(&menu, "OpenAI Personal").name, "OpenAI Personal", "no account is on the Codex CLI, so no row carries the marker");
     }
 
     #[test]

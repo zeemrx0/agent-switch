@@ -26,6 +26,10 @@ use crate::shallow_home;
 use crate::surface::{Env, Identity, Staged, Surface};
 use crate::vault::Slot;
 
+/// The start of the refusal that an adapter without consent gives while the app or a Codex process runs. The
+/// self-check reads it as "wait", not as a failure.
+pub const IN_USE: &str = "ChatGPT or a Codex process is using ~/.codex";
+
 /// Decides whether processes the app does not own (for example an IDE extension's `codex app-server`)
 /// may be sent SIGTERM. The adapter never terminates such a process without a `true` answer.
 pub type ConfirmOthers = Box<dyn Fn(&[CodexProc]) -> bool>;
@@ -99,7 +103,7 @@ impl ChatgptDesktop {
             pids.sort_unstable();
             pids.dedup();
             return Err(Error::Invalid(format!(
-                "ChatGPT or a Codex process is using ~/.codex (pids {}). agent-switch writes the login only while none of them runs. \
+                "{IN_USE} (pids {}). agent-switch writes the login only while none of them runs. \
                  Quit them, or run `agent-switch switch chatgpt-desktop <account> --restart` to let it quit the app",
                 join_pids(&pids)
             )));

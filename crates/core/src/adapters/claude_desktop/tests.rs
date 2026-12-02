@@ -244,6 +244,105 @@ fn a_new_profile_gets_the_config_as_is_the_runtime_and_a_sign_in_window() {
 }
 
 #[test]
+fn the_sign_in_marker_covers_the_wait_and_ends_with_it_or_with_a_failure() {
+    let fx = Fx::new();
+    fx.default_with_runtime();
+    let sys = Rc::new(FakeSystem::new(true));
+    assert!(sign_in_in_progress(&fx.paths, now_secs()).is_none());
+    add_profile(&fx.env(), sys.as_ref(), &req("team", None, false)).unwrap();
+    let marker = sign_in_in_progress(&fx.paths, now_secs()).expect("Claude is open for a sign-in");
+    assert_eq!((marker.account.as_str(), marker.dir.as_path()), ("team", fx.root().join("team").as_path()));
+    assert!(sign_in_in_progress(&fx.paths, marker.since + SIGN_IN_MARKER_TTL_S).is_none(), "a marker nobody cleared expires");
+    end_sign_in(&fx.paths).unwrap();
+    end_sign_in(&fx.paths).unwrap(); // nothing to clear is fine
+    assert!(sign_in_in_progress(&fx.paths, now_secs()).is_none());
+
+    // A dry run writes no marker, and an app that cannot open leaves none behind.
+    let fx = Fx::new();
+    fx.default_with_runtime();
+    add_profile(&fx.env(), sys.as_ref(), &req("team", None, true)).unwrap();
+    assert!(sign_in_in_progress(&fx.paths, now_secs()).is_none());
+    let mut broken = FakeSystem::new(true);
+    broken.open_fails = true;
+    assert!(add_profile(&fx.env(), &broken, &req("team", None, false)).is_err());
+    assert!(sign_in_in_progress(&fx.paths, now_secs()).is_none(), "the failure clears the marker");
+}
+
+#[test]
+fn a_confirmed_sign_in_moves_the_marker_to_signed_in_not_bound_and_it_does_not_expire() {
+    let fx = Fx::new();
+    let team = fx.root().join("team");
+    finish_sign_in(&fx.paths).unwrap(); // no marker: nothing to do
+    assert!(signed_in_unbound(&fx.paths).is_none());
+
+    begin_sign_in(&fx.paths, "team", &team).unwrap();
+    assert!(signed_in_unbound(&fx.paths).is_none(), "still waiting for the sign-in");
+    finish_sign_in(&fx.paths).unwrap();
+    let marker = signed_in_unbound(&fx.paths).expect("signed in, not bound yet");
+    assert_eq!((marker.account.as_str(), marker.dir.as_path()), ("team", team.as_path()));
+    assert!(sign_in_in_progress(&fx.paths, marker.since).is_none(), "the wait is over");
+    end_sign_in(&fx.paths).unwrap();
+    assert!(signed_in_unbound(&fx.paths).is_none());
+}
+
+#[test]
+fn an_automatic_enable_that_loses_the_lock_records_no_backup_a_terminal_enable_made_meanwhile() {
+    let (fx, _team, _) = unowned_default();
+    let sys = FakeSystem::new(true);
+    let held = session_mirror::lock(&fx.paths).unwrap(); // a terminal `default-link enable` holds the lock
+    let err = enable_default_link_automatically(&fx.env(), &sys, &quick(), reask()).unwrap_err();
+    assert!(matches!(err, Error::LockBusy(_)), "{err}");
+    let terminals = backups_dir(&fx.paths).join("claude-default-20300101-000000");
+    fs::create_dir_all(&terminals).unwrap(); // the terminal's backup appears in that window
+    drop(held);
+    assert!(prune_auto_backups(&fx.paths, 0).unwrap().is_empty());
+    assert!(terminals.is_dir(), "a backup of the user's own enable is never on the automatic list");
+}
+
+#[test]
+fn asking_for_the_link_lifts_the_opt_out_at_the_start_but_an_automatic_enable_does_not() {
+    let (fx, _team, _) = unowned_default();
+    fs::create_dir_all(fx.paths.support_dir()).unwrap();
+    fs::write(link_declined_file(&fx.paths), "").unwrap();
+    let stubborn = FakeSystem::new(false);
+    stubborn.add(1, MAIN);
+    assert!(enable_default_link_automatically(&fx.env(), &stubborn, &quick(), reask()).is_err());
+    assert!(link_declined(&fx.paths), "the self-check never lifts it");
+    enable_default_link(&fx.env(), &stubborn, &quick(), reask(), true).unwrap();
+    assert!(link_declined(&fx.paths), "a dry run lifts nothing");
+    assert!(enable_default_link(&fx.env(), &stubborn, &quick(), reask(), false).is_err(), "Claude will not quit");
+    assert!(!link_declined(&fx.paths), "the request itself ended the opt-out, though nothing moved");
+}
+
+#[test]
+fn pruning_keeps_the_newest_automatic_backups_and_never_touches_any_other_folder() {
+    let fx = Fx::new();
+    let root = backups_dir(&fx.paths);
+    let stamps = ["19990101-000000", "20250101-000000", "20250201-000000", "20250301-000000", "20250401-000000"];
+    for s in stamps {
+        fs::create_dir_all(root.join(format!("claude-default-{s}"))).unwrap();
+    }
+    fs::create_dir_all(root.join("something-else")).unwrap();
+    let dir = |i: usize| root.join(format!("claude-default-{}", stamps[i]));
+    // 0 and 4 were made by hand; 1, 2 and 3 by the self-check.
+    record_auto_backups(&fx.paths, &[dir(1), dir(2), dir(3)]).unwrap();
+    record_auto_backups(&fx.paths, &[]).unwrap();
+    assert_eq!(default_backups(&fx.paths).len(), 5);
+
+    assert_eq!(prune_auto_backups(&fx.paths, 2).unwrap(), vec![dir(1)]);
+    assert!(!dir(1).exists() && dir(0).is_dir() && dir(2).is_dir() && dir(3).is_dir() && dir(4).is_dir());
+    assert!(root.join("something-else").is_dir());
+    assert!(prune_auto_backups(&fx.paths, 2).unwrap().is_empty(), "nothing more to prune");
+    assert_eq!(prune_auto_backups(&fx.paths, 0).unwrap(), vec![dir(2), dir(3)]);
+    assert!(dir(0).is_dir() && dir(4).is_dir(), "a manual backup is never deleted");
+
+    // With nothing recorded there is nothing to delete, whatever the folders are called.
+    let bare = Fx::new();
+    fs::create_dir_all(backups_dir(&bare.paths).join("claude-default-20250101-000000")).unwrap();
+    assert!(prune_auto_backups(&bare.paths, 0).unwrap().is_empty());
+}
+
+#[test]
 fn a_new_profile_registers_the_default_folder_for_the_account_it_holds() {
     let fx = Fx::new();
     fx.default_with_runtime(); // signed in as personal, not registered
@@ -687,7 +786,7 @@ fn a_failure_after_the_move_puts_the_real_folder_back() {
 }
 
 #[test]
-fn enabling_needs_the_default_folder_registered_and_refuses_foreign_links() {
+fn enabling_refuses_an_unowned_folder_with_nothing_to_link_to_and_foreign_links() {
     let fx = Fx::new();
     fx.default_with_runtime();
     let sys = FakeSystem::new(true);
@@ -1416,4 +1515,721 @@ fn mirror_off_with_pending_deletion_completes() {
     let backups = backups_dir(&fx.paths).join("sessions");
     let moved = fs::read_dir(&backups).unwrap().map(|e| e.unwrap().path()).any(|stamp| stamp.join("team").join(format!("{S1}.json")).exists());
     assert!(moved, "the surviving copy is in the backup folder");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A default folder that no account owns
+// ---------------------------------------------------------------------------------------------
+
+const U_STRANGER: &str = "b485aecf-cccc-4ccc-8ccc-333333333333";
+
+/// The app's own folder holds an account that agent-switch does not know and is signed out. The managed
+/// `team` profile is signed in and bound to Claude Desktop. Returns the team profile and the folder's stats.
+fn unowned_default() -> (Fx, PathBuf, TreeStats) {
+    let fx = Fx::new();
+    fx.default_with_runtime();
+    make_profile(&fx.default(), Some(U_STRANGER), None);
+    fs::remove_file(fx.default().join("Cookies")).unwrap();
+    let team = fx.team_profile();
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("team")).unwrap();
+    config.save(&fx.paths).unwrap();
+    let before = tree_stats(&fx.default()).unwrap();
+    (fx, team, before)
+}
+
+fn backup_count(fx: &Fx) -> usize {
+    fs::read_dir(backups_dir(&fx.paths)).map(|d| d.count()).unwrap_or(0)
+}
+
+#[test]
+fn an_unowned_default_folder_is_backed_up_parked_and_replaced_by_a_link_to_the_bound_profile() {
+    let (fx, team, before) = unowned_default();
+    let sys = FakeSystem::new(true);
+    sys.add(1, MAIN);
+    let parked = parked_default_dir(&fx.paths);
+
+    let dry = enable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+    assert!(!dry.changed && dry.target == team && dry.parked.as_ref() == Some(&parked));
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+    assert!(*sys.quit_calls.borrow() == 0 && backup_count(&fx) == 0 && !parked.exists());
+
+    let report = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(report.changed && report.target == team && report.parked.as_ref() == Some(&parked));
+    assert!(*sys.quit_calls.borrow() >= 1, "Claude was quit first");
+    let backup = report.backup.unwrap();
+    assert!(backup.starts_with(backups_dir(&fx.paths)) && backup.file_name().unwrap().to_string_lossy().starts_with("claude-default-"));
+    assert_eq!(tree_stats(&backup).unwrap(), before, "a verified backup exists");
+    assert_eq!(tree_stats(&parked).unwrap(), before, "nothing was deleted: the real folder is parked whole");
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team.clone()));
+    assert_eq!(profile_uuid(&fx.default()).unwrap().as_deref(), Some(U_TEAM), "a Dock launch now reaches the bound account");
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(reg.link && reg.parked_default.as_ref() == Some(&parked));
+    assert_eq!(reg.profiles.keys().collect::<Vec<_>>(), ["team"], "the parked folder is not a profile");
+    assert!(!reg.profiles["team"].protected, "the bound profile is still an ordinary managed one");
+
+    let again = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(!again.changed && again.notes.iter().any(|n| n.contains("already")));
+    assert_eq!(backup_count(&fx), 1);
+}
+
+#[test]
+fn disabling_puts_the_parked_folder_back_and_forgets_it() {
+    let (fx, team, before) = unowned_default();
+    let sys = FakeSystem::new(true);
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    let parked = parked_default_dir(&fx.paths);
+
+    let dry = disable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+    assert!(!dry.changed && dry.target == parked);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team.clone()));
+
+    let report = disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(report.changed);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+    assert_eq!(tree_stats(&fx.default()).unwrap(), before, "the original folder is back as it was");
+    assert!(!parked.exists() && team.exists(), "the bound profile is not touched");
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(!reg.link && reg.parked_default.is_none() && !reg.profiles.contains_key("default"));
+    assert!(!disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+
+    // It can be linked again afterwards (a backup name is per second, so clear the first one).
+    fs::remove_dir_all(backups_dir(&fx.paths)).unwrap();
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+}
+
+#[test]
+fn a_failure_after_the_move_puts_an_unowned_folder_back() {
+    let (fx, _team, before) = unowned_default();
+    let sys = FakeSystem::new(true);
+    // Hold the registry lock so the last registry write fails after the folder was moved and linked.
+    let _held = FlockGuard::lock(&fx.paths.locks_dir().join("claude-desktop.lock"), Duration::from_secs(1)).unwrap();
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("real folder is back"), "{err}");
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+    assert_eq!(tree_stats(&fx.default()).unwrap(), before);
+    assert!(!parked_default_dir(&fx.paths).exists());
+    assert_eq!(backup_count(&fx), 1, "the backup stays, as evidence");
+}
+
+#[test]
+fn an_unowned_folder_is_not_linked_when_claude_will_not_quit_or_the_parking_place_is_taken() {
+    let (fx, _team, before) = unowned_default();
+    let stubborn = FakeSystem::new(false);
+    stubborn.add(1, MAIN);
+    let err = enable_default_link(&fx.env(), &stubborn, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("did not quit"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert!(backup_count(&fx) == 0 && Registry::load(&fx.paths).unwrap().parked_default.is_none());
+
+    fs::create_dir_all(parked_default_dir(&fx.paths)).unwrap();
+    let err = enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert_eq!(backup_count(&fx), 0);
+}
+
+#[test]
+fn an_unowned_folder_is_refused_before_anything_changes_without_a_bound_profile() {
+    let (fx, team, before) = unowned_default();
+    let sys = FakeSystem::new(true);
+    let untouched = |why: &str| {
+        assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before), "{why}");
+        assert!(backup_count(&fx) == 0 && !parked_default_dir(&fx.paths).exists() && *sys.quit_calls.borrow() == 0, "{why}");
+    };
+
+    // Unmanaged and never active.
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::Unmanaged).unwrap();
+    config.save(&fx.paths).unwrap();
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("not registered") && err.contains("no account bound"), "{err}");
+    untouched("unmanaged");
+
+    // Bound to an account that has no registered profile.
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("personal")).unwrap();
+    config.save(&fx.paths).unwrap();
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap_err().to_string().contains("no account bound"));
+    untouched("no profile");
+
+    // Bound profile signed in as someone else.
+    make_profile(&team, Some(U_PERSONAL), Some(future()));
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("team")).unwrap();
+    config.save(&fx.paths).unwrap();
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("signed in as another account"), "{err}");
+    untouched("wrong account");
+
+    // A profile that was never signed in.
+    make_profile(&team, None, None);
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).is_err());
+    untouched("never signed in");
+}
+
+#[test]
+fn an_unowned_folder_links_to_the_active_profile_when_the_bound_account_has_none() {
+    let (fx, team, _) = unowned_default();
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("personal")).unwrap();
+    config.save(&fx.paths).unwrap();
+    crate::state::State::update(&fx.paths, |s| s.set_active(SurfaceKind::ClaudeDesktop, Some("team".into()))).unwrap();
+    let report = enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap();
+    assert!(report.changed);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team));
+}
+
+#[test]
+fn a_recorded_link_over_a_real_folder_is_not_linked_again() {
+    let (fx, _team, before) = unowned_default();
+    Registry::update(&fx.paths, |r| {
+        r.link = true;
+        r.parked_default = Some(parked_default_dir(&fx.paths));
+        Ok(())
+    })
+    .unwrap();
+    let err = enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("real folder"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+}
+
+#[test]
+fn disabling_refuses_when_the_parked_folder_is_missing() {
+    let (fx, team, _) = unowned_default();
+    let sys = FakeSystem::new(true);
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    fs::rename(parked_default_dir(&fx.paths), fx._home.path().join("moved-by-hand")).unwrap();
+    let err = disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("missing"), "{err}");
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team), "the link is left alone");
+    assert!(Registry::load(&fx.paths).unwrap().link);
+}
+
+#[test]
+fn a_registry_without_a_parked_folder_reads_and_writes_as_before() {
+    let fx = Fx::new();
+    fs::create_dir_all(fx.root()).unwrap();
+    fs::write(fx.root().join("profiles.json"), r#"{"version":1,"link":true,"profiles":{"a":{"dir":"/x","protected":true}}}"#).unwrap();
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(reg.link && reg.parked_default.is_none());
+    Registry::update(&fx.paths, |_| Ok(())).unwrap();
+    assert!(!fs::read_to_string(fx.root().join("profiles.json")).unwrap().contains("parked_default"));
+}
+
+#[test]
+fn a_switch_repoints_the_link_of_an_unowned_folder_and_status_names_the_linked_profile() {
+    let (fx, team, _) = unowned_default();
+    let personal = fx.root().join("personal");
+    make_profile(&personal, Some(U_PERSONAL), Some(future()));
+    fx.register("personal", &personal, false);
+    let sys = Rc::new(FakeSystem::new(true));
+    let a = fx.adapter(&sys);
+    enable_default_link(&fx.env(), sys.as_ref(), &quick(), reask(), false).unwrap();
+    let config = Config::load(&fx.paths).unwrap();
+
+    // Not running: the identity is the linked profile's, and the note says so instead of "default folder".
+    let id = a.current_identity(&fx.env()).unwrap().unwrap();
+    assert_eq!((id.account_id.as_deref(), id.uuid.as_deref()), (Some("team"), Some(U_TEAM)));
+    let note = id.note.unwrap();
+    assert!(note.contains("links to the profile of `team`") && !note.contains("shows the default folder"), "{note}");
+
+    assert!(a.stage(&fx.env(), &fx.account("personal")).is_ok());
+    switch::activate(&fx.env(), &config, &a, "personal").unwrap();
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(personal.clone()));
+    let id = a.current_identity(&fx.env()).unwrap().unwrap();
+    assert_eq!(id.account_id.as_deref(), Some("personal"));
+    assert!(id.note.unwrap().contains("links to the profile of `personal`"));
+    switch::activate(&fx.env(), &config, &a, "team").unwrap();
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team));
+    assert!(parked_default_dir(&fx.paths).is_dir(), "switching never touches the parked folder");
+
+    // A Dock launch opens the default path with no profile argument: it resolves through the link.
+    sys.add(5, MAIN);
+    let id = a.current_identity(&fx.env()).unwrap().unwrap();
+    assert_eq!(id.account_id.as_deref(), Some("team"));
+    assert!(!id.note.unwrap_or_default().contains("differs from the binding"));
+
+    // A real folder at the default path stops a switch before anything is quit.
+    fs::remove_file(fx.default()).unwrap();
+    fs::create_dir_all(fx.default()).unwrap();
+    let a = fx.adapter(&sys).with_restart();
+    assert!(a.stage(&fx.env(), &fx.account("personal")).unwrap_err().to_string().contains("real folder"));
+    assert_eq!(*sys.quit_calls.borrow(), 0);
+}
+
+#[test]
+fn the_mirror_counts_a_linked_default_once_and_keeps_the_parked_folders_sessions_in_the_sync() {
+    let (fx, team, _) = unowned_default();
+    put_session(&fx.default(), U_STRANGER, &session(S1, 3));
+    put_session(&team, U_TEAM, &session(S2, 1));
+    let sys = FakeSystem::new(true);
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    let parked = parked_default_dir(&fx.paths);
+
+    let profiles = session_mirror::profiles(&fx.paths).unwrap();
+    let ids: Vec<(&str, bool)> = profiles.iter().map(|p| (p.id.as_str(), p.is_default)).collect();
+    assert_eq!(ids, [("team", true), ("default", false)], "the default path and the team profile are one folder");
+    assert_eq!(profiles[1].dir, parked);
+
+    session_mirror::sync(&fx.paths, || false).unwrap();
+    assert!(has_session(&team, U_TEAM, S1), "the parked folder's session reaches the linked account");
+    assert!(has_session(&parked, U_STRANGER, S2) && has_session(&parked, U_STRANGER, S1), "its own sessions stay");
+    // The linked path is not mirrored onto itself: the team profile holds each record once.
+    let count = |dir: &Path| fs::read_dir(session_folder(dir, U_TEAM)).unwrap().count();
+    assert_eq!(count(&team), 2);
+
+    // A later sync (a switch) is stable, and a new session in the linked profile reaches the parked one.
+    let s3 = "local_33333333-0000-4000-8000-0000000000a3";
+    put_session(&fx.default(), U_TEAM, &session(s3, 1));
+    let again = session_mirror::sync(&fx.paths, || false).unwrap();
+    assert!(again.notes.is_empty(), "{:?}", again.notes);
+    assert!(has_session(&parked, U_STRANGER, s3));
+
+    // After the link is off the folder is the default again and is still `default` in the manifest.
+    disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    let ids: Vec<String> = session_mirror::profiles(&fx.paths).unwrap().into_iter().map(|p| p.id).collect();
+    assert_eq!(ids, ["team", "default"]);
+    let manifest = session_mirror::Manifest::load(&session_mirror::Manifest::file(&fx.paths)).unwrap();
+    assert!(manifest.sessions[S1].copies.contains_key("default") && manifest.sessions[S1].copies.contains_key("team"));
+}
+
+#[test]
+fn removing_the_linked_profile_is_refused_until_the_link_is_off() {
+    let (fx, _team, _) = unowned_default();
+    let personal = fx.root().join("personal");
+    make_profile(&personal, Some(U_PERSONAL), Some(future()));
+    fx.register("personal", &personal, false);
+    let sys = FakeSystem::new(true);
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+
+    let err = plan_remove(&fx.paths, &sys, "team").unwrap_err().to_string();
+    assert!(err.contains(REFUSAL_LINK_POINTS) && err.contains("dangling") && err.contains("default-link disable"), "{err}");
+    assert!(fx.root().join("team").exists(), "nothing was deleted");
+    // A profile the link does not point at can go.
+    assert!(matches!(plan_remove(&fx.paths, &sys, "personal"), Ok(Some(RemovePlan::Delete(_)))));
+
+    disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(matches!(plan_remove(&fx.paths, &sys, "team"), Ok(Some(RemovePlan::Delete(_)))));
+}
+
+#[test]
+fn doctor_warns_when_the_dock_opens_a_folder_that_is_not_the_bound_account() {
+    let (fx, _team, _) = unowned_default();
+    let details = || -> Vec<(Level, String)> { doctor_checks(&fx.env()).into_iter().map(|c| (c.level, c.detail)).collect() };
+
+    let warn = details().into_iter().find(|(l, d)| *l == Level::Warn && d.contains("Dock or Spotlight")).expect("a warning");
+    assert!(warn.1.contains("not a registered profile") && warn.1.contains("signed out") && warn.1.contains("`team`") && warn.1.contains("default-link enable"), "{}", warn.1);
+
+    enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap();
+    let now = details();
+    assert!(!now.iter().any(|(_, d)| d.contains("Dock or Spotlight")), "{now:?}");
+    let linked = now.iter().find(|(_, d)| d.contains("the default folder is a link to")).expect("link line");
+    assert!(linked.0 == Level::Ok && linked.1.contains("parked at") && linked.1.contains("_original-default"), "{linked:?}");
+
+    fs::rename(parked_default_dir(&fx.paths), fx._home.path().join("elsewhere")).unwrap();
+    assert!(details().iter().any(|(l, d)| *l == Level::Warn && d.contains("parked original folder") && d.contains("missing")));
+}
+
+#[test]
+fn doctor_stays_quiet_about_a_signed_in_registered_default_and_an_unbound_surface() {
+    let (fx, _team, _) = bound_fixture(); // default = personal, registered and signed in; bound to personal
+    assert!(!doctor_checks(&fx.env()).iter().any(|c| c.detail.contains("Dock or Spotlight")));
+
+    let (fx, _team, _) = unowned_default();
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::Unmanaged).unwrap();
+    config.save(&fx.paths).unwrap();
+    assert!(!doctor_checks(&fx.env()).iter().any(|c| c.detail.contains("Dock or Spotlight")));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The link opens the bound account, whoever owns the default folder
+// ---------------------------------------------------------------------------------------------
+
+/// The app's own folder is the registered, signed-in profile of `personal`; Claude Desktop is bound to the
+/// managed `team` profile. Returns the team profile and the folder's stats.
+fn owned_by_personal_bound_to_team() -> (Fx, PathBuf, TreeStats) {
+    let fx = Fx::new();
+    let before = registered_default(&fx);
+    let team = fx.team_profile();
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("team")).unwrap();
+    config.save(&fx.paths).unwrap();
+    (fx, team, before)
+}
+
+fn set_active(fx: &Fx, id: &str) {
+    crate::state::State::update(&fx.paths, |s| s.set_active(SurfaceKind::ClaudeDesktop, Some(id.into()))).unwrap();
+}
+
+#[test]
+fn an_owned_default_folder_moves_to_its_owner_and_the_link_opens_the_bound_account() {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    let sys = FakeSystem::new(true);
+    let personal = fx.root().join("personal");
+    assert_eq!(planned_link_account(&fx.paths), Some("team".to_string()), "the dialog can name the account before anything happens");
+
+    let dry = enable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+    assert!(!dry.changed && dry.target == team && dry.linked.as_deref() == Some("team") && dry.moved_to.as_ref() == Some(&personal));
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+
+    let report = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(report.changed && report.target == team && report.linked.as_deref() == Some("team") && report.parked.is_none());
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team.clone()), "a Dock launch reaches the bound account, not the folder's owner");
+    assert_eq!(profile_uuid(&fx.default()).unwrap().as_deref(), Some(U_TEAM));
+    assert_eq!(tree_stats(&personal).unwrap(), before, "the owner's data moved whole and stays its protected profile");
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(reg.link && reg.parked_default.is_none() && reg.profiles["personal"].protected && reg.profiles["personal"].dir == personal);
+
+    let again = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(!again.changed && again.linked.as_deref() == Some("team") && again.notes.iter().any(|n| n.contains("already")));
+
+    // Doctor names the account the link opens.
+    let linked = doctor_checks(&fx.env()).into_iter().find(|c| c.detail.contains("the default folder is a link to")).unwrap();
+    assert!(linked.level == Level::Ok && linked.detail.contains("the profile of `team`"), "{}", linked.detail);
+
+    // Disabling puts the owner's folder back at the default path.
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+    assert_eq!(tree_stats(&fx.default()).unwrap(), before);
+    assert!(!personal.exists() && team.exists());
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(!reg.link && reg.profiles["personal"].dir == fx.default());
+}
+
+#[test]
+fn an_owned_default_folder_bound_to_its_owner_links_to_the_moved_folder() {
+    let fx = Fx::new();
+    let before = registered_default(&fx);
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("personal")).unwrap();
+    config.save(&fx.paths).unwrap();
+    let report = enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap();
+    let personal = fx.root().join("personal");
+    assert!(report.changed && report.linked.as_deref() == Some("personal") && report.target == personal);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(personal.clone()));
+    assert_eq!(tree_stats(&personal).unwrap(), before);
+}
+
+#[test]
+fn the_link_needs_a_signed_in_profile_and_falls_back_to_the_active_account() {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    let sys = FakeSystem::new(true);
+    let untouched = |why: &str| {
+        assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before), "{why}");
+        assert!(backup_count(&fx) == 0 && !fx.root().join("personal").exists() && *sys.quit_calls.borrow() == 0, "{why}");
+        assert!(!Registry::load(&fx.paths).unwrap().link, "{why}");
+    };
+
+    // The bound profile is signed out and nothing else is active: refuse, and name the account to sign in.
+    make_profile(&team, Some(U_TEAM), Some(past()));
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("`team`") && err.contains("signed out") && err.contains("sign in"), "{err}");
+    untouched("expired cookie");
+    assert_eq!(planned_link_account(&fx.paths), None);
+
+    // No session cookie at all.
+    fs::remove_file(team.join("Cookies")).unwrap();
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string().contains("`team`"));
+    untouched("no cookie");
+
+    // The active account is tried next. Here it owns the folder, so the link follows it.
+    set_active(&fx, "personal");
+    assert_eq!(planned_link_account(&fx.paths), Some("personal".to_string()));
+    let report = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    let personal = fx.root().join("personal");
+    assert!(report.changed && report.linked.as_deref() == Some("personal") && report.target == personal);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(personal));
+}
+
+#[test]
+fn an_unowned_folder_follows_the_active_account_when_the_bound_one_is_signed_out_and_refuses_when_none_is_signed_in() {
+    let (fx, team, before) = unowned_default();
+    let personal = fx.root().join("personal");
+    make_profile(&personal, Some(U_PERSONAL), Some(future()));
+    fx.register("personal", &personal, false);
+    make_profile(&team, Some(U_TEAM), Some(past()));
+    set_active(&fx, "personal");
+    let sys = FakeSystem::new(true);
+
+    // Both signed out: the first account named is the bound one.
+    make_profile(&personal, Some(U_PERSONAL), Some(past()));
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("`team`") && err.contains("`personal`") && err.contains("profile of `team`"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert!(backup_count(&fx) == 0 && *sys.quit_calls.borrow() == 0);
+
+    make_profile(&personal, Some(U_PERSONAL), Some(future()));
+    let report = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    assert!(report.changed && report.linked.as_deref() == Some("personal") && report.target == personal);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(personal));
+}
+
+#[test]
+fn doctor_warns_when_the_dock_opens_the_folder_of_an_account_that_is_not_the_bound_one() {
+    let (fx, _team, _) = owned_by_personal_bound_to_team();
+    let details = || -> Vec<(Level, String)> { doctor_checks(&fx.env()).into_iter().map(|c| (c.level, c.detail)).collect() };
+    let warn = details().into_iter().find(|(l, d)| *l == Level::Warn && d.contains("Dock or Spotlight")).expect("a warning");
+    assert!(warn.1.contains("the profile of `personal`") && warn.1.contains("(`team`)") && warn.1.contains("default-link enable"), "{}", warn.1);
+
+    enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap();
+    assert!(!details().iter().any(|(_, d)| d.contains("Dock or Spotlight")), "{:?}", details());
+
+    // An owner that is the bound account but signed out is told to sign in, not to link.
+    let (fx, _team, _) = bound_fixture();
+    make_profile(&fx.default(), Some(U_PERSONAL), Some(past()));
+    let warn = doctor_checks(&fx.env()).into_iter().find(|c| c.detail.contains("Dock or Spotlight")).expect("a warning");
+    assert!(warn.detail.contains("not signed in") && warn.detail.contains("sign in to `personal`"), "{}", warn.detail);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude reopened during the move, and the shared lock
+// ---------------------------------------------------------------------------------------------
+
+/// A machine where Claude starts once `when` says so, like a person clicking the Dock during the backup.
+/// With `blind`, the process list cannot be read from then on.
+struct Reopens<'a> {
+    inner: FakeSystem,
+    when: Box<dyn Fn() -> bool + 'a>,
+    fired: std::cell::Cell<bool>,
+    blind: bool,
+}
+
+impl<'a> Reopens<'a> {
+    fn new(when: impl Fn() -> bool + 'a) -> Self {
+        Reopens { inner: FakeSystem::new(true), when: Box::new(when), fired: std::cell::Cell::new(false), blind: false }
+    }
+}
+
+impl System for Reopens<'_> {
+    fn processes(&self) -> Result<Vec<ProcInfo>> {
+        if !self.fired.get() && (self.when)() {
+            self.fired.set(true);
+            self.inner.add(77, MAIN);
+            if self.blind {
+                return Err(Error::Invalid("ps failed".into()));
+            }
+        }
+        self.inner.processes()
+    }
+    fn env_var(&self, pid: u32, key: &str) -> Result<Option<String>> {
+        self.inner.env_var(pid, key)
+    }
+    fn request_quit(&self, target: &macos_apps::AppTarget) -> Result<macos_apps::QuitReply> {
+        self.inner.request_quit(target)
+    }
+    fn open(&self, target: &macos_apps::AppTarget) -> Result<()> {
+        self.inner.open(target)
+    }
+    fn open_new_with_args(&self, target: &macos_apps::AppTarget, args: &[String]) -> Result<()> {
+        self.inner.open_new_with_args(target, args)
+    }
+    fn terminate(&self, pid: u32) -> Result<()> {
+        self.inner.terminate(pid)
+    }
+}
+
+#[test]
+fn a_claude_opened_during_the_backup_stops_the_move_before_anything_is_renamed() {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    let sys = Reopens::new(|| backup_count(&fx) > 0);
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("opened again while the folder was backed up") && err.contains("77") && err.contains("Nothing was moved"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert!(!fx.root().join("personal").exists() && team.exists() && !Registry::load(&fx.paths).unwrap().link);
+
+    // Once Claude is closed again the same command goes through.
+    fs::remove_dir_all(backups_dir(&fx.paths)).unwrap();
+    assert!(enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap().changed);
+}
+
+#[test]
+fn a_claude_opened_just_after_the_link_swap_puts_the_real_folder_back() {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    let default = fx.default();
+    let sys = Reopens::new(|| link_state(&default).is_ok_and(|s| matches!(s, LinkState::Symlink(_))));
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("opened again while the folder was moved") && err.contains("real folder is back"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert!(!fx.root().join("personal").exists() && team.exists());
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(!reg.link && reg.profiles["personal"].dir == fx.default());
+}
+
+#[test]
+fn an_unreadable_process_list_after_the_swap_counts_as_a_running_claude() {
+    let (fx, _team, before) = owned_by_personal_bound_to_team();
+    let default = fx.default();
+    let mut sys = Reopens::new(|| link_state(&default).is_ok_and(|s| matches!(s, LinkState::Symlink(_))));
+    sys.blind = true;
+    let err = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string();
+    assert!(err.contains("process list could not be read") && err.contains("real folder is back"), "{err}");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+}
+
+#[test]
+fn enable_and_disable_hold_the_session_mirror_lock_and_a_dry_run_does_not_need_it() {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    let sys = FakeSystem::new(true);
+    let held = session_mirror::lock(&fx.paths).unwrap();
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).is_err());
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).is_err());
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), true).is_ok(), "a dry run writes nothing");
+    assert_eq!((link_state(&fx.default()).unwrap(), tree_stats(&fx.default()).unwrap()), (LinkState::Real, before));
+    assert!(backup_count(&fx) == 0 && !Registry::load(&fx.paths).unwrap().link);
+    drop(held);
+
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    // While a mirror run holds the lock, the link cannot be taken apart either.
+    let held = session_mirror::lock(&fx.paths).unwrap();
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).is_err());
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team));
+    drop(held);
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A registry that an older build rewrote
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_lost_parked_record_is_found_again_by_the_usual_parking_place() {
+    let (fx, team, before) = unowned_default();
+    let sys = FakeSystem::new(true);
+    enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+    let parked = parked_default_dir(&fx.paths);
+    // An older agent-switch saves the registry without the field it does not know.
+    Registry::update(&fx.paths, |r| {
+        r.parked_default = None;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!fs::read_to_string(fx.root().join("profiles.json")).unwrap().contains("parked_default"));
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert_eq!(reg.parked(&fx.paths), Some(parked.clone()));
+    assert_eq!(Registry { link: false, ..reg }.parked(&fx.paths), None, "with the link off a leftover folder is not claimed");
+
+    // The mirror still syncs it and doctor says what it found.
+    let ids: Vec<(String, PathBuf)> = session_mirror::profiles(&fx.paths).unwrap().into_iter().map(|p| (p.id, p.dir)).collect();
+    assert!(ids.contains(&("default".to_string(), parked.clone())), "{ids:?}");
+    let line = doctor_checks(&fx.env()).into_iter().find(|c| c.detail.contains("the default folder is a link to")).unwrap();
+    assert!(line.detail.contains("parked at") && line.detail.contains("record was lost"), "{}", line.detail);
+
+    let dry = disable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+    assert!(!dry.changed && dry.target == parked);
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+    assert_eq!(tree_stats(&fx.default()).unwrap(), before, "the original folder is back whole");
+    assert!(!parked.exists() && team.exists());
+    let reg = Registry::load(&fx.paths).unwrap();
+    assert!(!reg.link && reg.parked_default.is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A crash between the move and the registry write
+// ---------------------------------------------------------------------------------------------
+
+/// `enable` moved the unowned default folder to the parking place and stopped there: with `linked` it had
+/// also made the link. The registry is as it was.
+fn crashed_unowned(linked: bool) -> (Fx, PathBuf, TreeStats) {
+    let (fx, team, before) = unowned_default();
+    fs::create_dir_all(fx.root()).unwrap();
+    fs::rename(fx.default(), parked_default_dir(&fx.paths)).unwrap();
+    if linked {
+        std::os::unix::fs::symlink(&team, fx.default()).unwrap();
+    }
+    (fx, team, before)
+}
+
+/// The same for the folder of `personal`, which moves to its managed folder.
+fn crashed_owned(linked: bool) -> (Fx, PathBuf, TreeStats) {
+    let (fx, team, before) = owned_by_personal_bound_to_team();
+    fs::rename(fx.default(), fx.root().join("personal")).unwrap();
+    if linked {
+        std::os::unix::fs::symlink(&team, fx.default()).unwrap();
+    }
+    (fx, team, before)
+}
+
+#[test]
+fn enable_finishes_a_move_that_stopped_before_the_registry_was_saved() {
+    for linked in [false, true] {
+        let (fx, team, before) = crashed_unowned(linked);
+        let parked = parked_default_dir(&fx.paths);
+        let sys = FakeSystem::new(true);
+
+        let dry = enable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+        assert!(!dry.changed && dry.target == team && dry.notes.iter().any(|n| n.contains("earlier enable")), "linked={linked}");
+        assert!(!Registry::load(&fx.paths).unwrap().link);
+
+        let report = enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+        assert!(report.changed && report.linked.as_deref() == Some("team") && report.parked.as_ref() == Some(&parked), "linked={linked}");
+        assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team.clone()));
+        assert_eq!(tree_stats(&parked).unwrap(), before, "nothing was copied or lost");
+        let reg = Registry::load(&fx.paths).unwrap();
+        assert!(reg.link && reg.parked_default.as_ref() == Some(&parked));
+        assert_eq!(backup_count(&fx), 0, "the move was already backed up before the stop");
+        assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().notes.iter().any(|n| n.contains("already")));
+    }
+}
+
+#[test]
+fn enable_finishes_an_interrupted_move_of_an_owned_folder_and_opens_the_bound_account() {
+    for linked in [false, true] {
+        let (fx, team, before) = crashed_owned(linked);
+        let personal = fx.root().join("personal");
+        let report = enable_default_link(&fx.env(), &FakeSystem::new(true), &quick(), reask(), false).unwrap();
+        assert!(report.changed && report.linked.as_deref() == Some("team"), "linked={linked}");
+        assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team.clone()));
+        assert_eq!(tree_stats(&personal).unwrap(), before);
+        let reg = Registry::load(&fx.paths).unwrap();
+        assert!(reg.link && reg.profiles["personal"].protected && reg.profiles["personal"].dir == personal);
+    }
+}
+
+#[test]
+fn disable_reverses_a_move_that_stopped_before_the_registry_was_saved() {
+    for owned in [false, true] {
+        for linked in [false, true] {
+            let (fx, team, before) = if owned { crashed_owned(linked) } else { crashed_unowned(linked) };
+            let sys = FakeSystem::new(true);
+            let dry = disable_default_link(&fx.env(), &sys, &quick(), reask(), true).unwrap();
+            assert!(!dry.changed && dry.notes.iter().any(|n| n.contains("moving it back")), "owned={owned} linked={linked}");
+            assert_eq!(link_state(&fx.default()).unwrap(), if linked { LinkState::Symlink(team.clone()) } else { LinkState::Missing });
+
+            let report = disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap();
+            assert!(report.changed, "owned={owned} linked={linked}");
+            assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Real);
+            assert_eq!(tree_stats(&fx.default()).unwrap(), before, "owned={owned} linked={linked}");
+            assert!(!parked_default_dir(&fx.paths).exists() && !fx.root().join("personal").exists() && team.exists());
+            let reg = Registry::load(&fx.paths).unwrap();
+            assert!(!reg.link && reg.parked_default.is_none());
+            assert!(!disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed);
+            // The folder is whole again, so the link can be enabled again from scratch.
+            fs::remove_dir_all(backups_dir(&fx.paths)).ok();
+            assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap().changed, "owned={owned} linked={linked}");
+        }
+    }
+}
+
+#[test]
+fn a_recovery_waits_for_claude_and_never_touches_a_link_it_did_not_make() {
+    let (fx, team, before) = crashed_unowned(true);
+    let parked = parked_default_dir(&fx.paths);
+    let stubborn = FakeSystem::new(false);
+    stubborn.add(1, MAIN);
+    assert!(enable_default_link(&fx.env(), &stubborn, &quick(), reask(), false).unwrap_err().to_string().contains("did not quit"));
+    assert!(disable_default_link(&fx.env(), &stubborn, &quick(), reask(), false).unwrap_err().to_string().contains("did not quit"));
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(team));
+    assert_eq!(tree_stats(&parked).unwrap(), before);
+    assert!(!Registry::load(&fx.paths).unwrap().link);
+
+    // A link to a folder that no profile owns is somebody else's, even with a folder at the parking place.
+    let elsewhere = fx._home.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::remove_file(fx.default()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fx.default()).unwrap();
+    let sys = FakeSystem::new(true);
+    assert!(enable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string().contains("did not create"));
+    assert!(disable_default_link(&fx.env(), &sys, &quick(), reask(), false).unwrap_err().to_string().contains("did not create"));
+    assert_eq!(link_state(&fx.default()).unwrap(), LinkState::Symlink(elsewhere));
+    assert_eq!(tree_stats(&parked).unwrap(), before);
 }

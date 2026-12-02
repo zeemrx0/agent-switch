@@ -70,7 +70,19 @@ pub fn add(opts: &AddOptions) -> Result<i32> {
         let config = Config::load(&app.paths)?;
         let acct = config.account(id).ok_or_else(|| Error::NotFound(format!("account `{id}`")))?;
         println!("Claude opened on the new profile. Sign in with the account for `{id}` in that window; waiting for the sign-in (up to 10 minutes)...");
-        let session = manage::confirm_sign_in(acct, &report.dir, SIGN_IN_TIMEOUT, SIGN_IN_POLL)?;
+        let confirmed = manage::confirm_sign_in(acct, &report.dir, SIGN_IN_TIMEOUT, SIGN_IN_POLL);
+        // A failed wait ends the protection of the new profile. A confirmed sign-in keeps it until the user binds
+        // an account to Claude Desktop or this Claude window is closed, so the window just signed in to stays open.
+        let session = match confirmed {
+            Ok(session) => {
+                manage::finish_sign_in(&app.paths)?;
+                session
+            }
+            Err(e) => {
+                manage::end_sign_in(&app.paths)?;
+                return Err(e);
+            }
+        };
         println!("  confirmed: the profile matches `{id}` and {}", session.describe());
     }
     if !report.dry_run {
@@ -98,11 +110,19 @@ pub fn default_link(action: &str, dry_run: bool) -> Result<i32> {
             if let (Some(backup), Some(stats)) = (&report.backup, report.stats) {
                 println!("claude-desktop: {} {} ({} files, {} logical)", verb("backed up to", "would back up to"), backup.display(), stats.files, gib(stats.bytes));
             }
-            println!("claude-desktop: {} {} -> {}", verb("linked", "would link"), report.default.display(), report.target.display());
-            println!("Restore by hand if ever needed: quit Claude, remove the link {0}, and move {1} back to {0}.", report.default.display(), report.target.display());
+            if let Some(parked) = &report.parked {
+                println!("claude-desktop: {} the default folder (no account owns it) to {}", verb("parked", "would park"), parked.display());
+            }
+            let opens = report.linked.as_deref().map(|id| format!(" (a Dock launch opens `{id}`)")).unwrap_or_default();
+            println!("claude-desktop: {} {} -> {}{opens}", verb("linked", "would link"), report.default.display(), report.target.display());
+            let original = report.moved_to.as_ref().unwrap_or(&report.target);
+            println!("Undo with `agent-switch default-link disable`. By hand: quit Claude, remove the link {0}, and move {1} back to {0}.", report.default.display(), original.display());
         } else {
             println!("claude-desktop: {} {} back to {}", verb("moved", "would move"), report.target.display(), report.default.display());
         }
+    }
+    if action == "disable" && !report.dry_run {
+        println!("The menu bar app's self-check leaves the Dock launch alone now. `agent-switch default-link enable` ends this.");
     }
     Ok(0)
 }

@@ -150,7 +150,10 @@ pub struct ProfileRef {
     pub is_default: bool,
 }
 
-/// Registry profiles plus the app's default folder, de-duplicated by canonical path.
+/// Registry profiles plus the app's default folder, de-duplicated by canonical path. While the link is on,
+/// the default path leads to a registered profile and is not counted again. A default folder that the link
+/// moved aside (no account owned it) stays in the sync as `default`, at its parked path, so its sessions keep
+/// flowing to the accounts and nothing in it is dropped from the manifest.
 pub fn profiles(paths: &Paths) -> Result<Vec<ProfileRef>> {
     let registry = Registry::load(paths)?;
     let default = default_profile(paths);
@@ -166,6 +169,9 @@ pub fn profiles(paths: &Paths) -> Result<Vec<ProfileRef>> {
     }
     if default.is_dir() && !seen.contains(&default_canon) {
         out.push(ProfileRef { id: "default".into(), dir: default, is_default: true });
+    }
+    if let Some(parked) = registry.parked(paths).filter(|p| p.is_dir() && !seen.contains(&canon(p)) && !out.iter().any(|r| r.id == "default")) {
+        out.push(ProfileRef { id: "default".into(), dir: parked, is_default: false });
     }
     Ok(out)
 }

@@ -109,6 +109,10 @@ pub fn note_for(event: &Event, config: &Config) -> Option<Note> {
         EventKind::AccountDead => Some(Note::info(key, "Sign-in needed", format!("{to} needs a new sign-in: its saved login was rejected."))),
         EventKind::RefreshHalted => Some(Note::info(key, "Login refresh paused", event.detail.clone().unwrap_or_default())),
         EventKind::AutoPaused => Some(Note::info(key, "Auto-switch paused", event.detail.clone().unwrap_or_default())),
+        EventKind::Repaired => Some(Note::info(key, format!("Repaired {surface}"), format!("{surface} was not on {to}. {}", event.detail.clone().unwrap_or_default()))),
+        EventKind::RepairFailed => Some(Note::info(key, format!("Could not repair {surface}"), event.detail.clone().unwrap_or_default())),
+        EventKind::NeedsSignIn => Some(Note::info(key, "Sign-in needed", format!("{surface}: {}", event.detail.clone().unwrap_or_default()))),
+        EventKind::RepairWaiting => Some(Note::info(key, format!("Repair of {surface} is waiting"), event.detail.clone().unwrap_or_default())),
         EventKind::AutoResumed | EventKind::Rejoined => None,
     }
 }
@@ -289,6 +293,19 @@ mod tests {
         let n = note_for(&e, &config()).unwrap();
         assert_eq!(n.body, "Personal is at 91%. Switched Claude CLI to Team.");
         assert_eq!(n.buttons, Buttons::None);
+    }
+
+    #[test]
+    fn a_repair_and_a_problem_that_needs_the_user_each_raise_a_plain_note() {
+        let on = |kind, detail: &str| Event { surface: Some("claude-desktop".into()), to: Some("team".into()), detail: Some(detail.into()), ..event(kind) };
+        let n = note_for(&on(EventKind::Repaired, "relaunched on Team"), &config()).unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str()), ("Repaired Claude Desktop", "Claude Desktop was not on Team. relaunched on Team"));
+        let n = note_for(&on(EventKind::RepairFailed, "the keychain refused"), &config()).unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str(), n.buttons), ("Could not repair Claude Desktop", "the keychain refused", Buttons::None));
+        let n = note_for(&on(EventKind::NeedsSignIn, "Team is signed out"), &config()).unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str()), ("Sign-in needed", "Claude Desktop: Team is signed out"));
+        let n = note_for(&on(EventKind::RepairWaiting, "waiting for ChatGPT to close"), &config()).unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str(), n.buttons), ("Repair of Claude Desktop is waiting", "waiting for ChatGPT to close", Buttons::None));
     }
 
     #[test]

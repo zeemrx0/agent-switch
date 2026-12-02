@@ -99,8 +99,10 @@ fn main() {
 fn current_menu(paths: &Paths, watcher_running: bool, force_offer: Option<ForceOffer>, switching: Option<PendingSwitch>) -> Vec<Entry> {
     match (Config::load(paths), State::load(paths)) {
         (Ok(config), Ok(state)) => {
+            let mut desktop_link = false;
             let desktop_profiles = match claude_desktop::Registry::load(paths) {
                 Ok(registry) => {
+                    desktop_link = registry.link;
                     // An account that the app's own folder is signed in as needs no setup: the switch registers it.
                     let adoptable = claude_desktop::manage::unregistered_default_owner(paths, &config, &registry).map(|a| a.id.clone());
                     registry.profiles.into_keys().chain(adoptable).collect()
@@ -111,11 +113,11 @@ fn current_menu(paths: &Paths, watcher_running: bool, force_offer: Option<ForceO
                     config.accounts.iter().map(|a| a.id.clone()).collect()
                 }
             };
-            let ctx = Ctx { now: now_secs(), login: login_item::status(), watcher_running, force_offer, switching, desktop_profiles };
+            let ctx = Ctx { now: now_secs(), login: login_item::status(), watcher_running, force_offer, switching, desktop_profiles, desktop_link };
             menu::build(&config, &state, &ctx)
         }
         (Err(e), _) | (_, Err(e)) => {
-            let ctx = Ctx { now: now_secs(), login: login_item::status(), watcher_running, force_offer, switching, desktop_profiles: Default::default() };
+            let ctx = Ctx { now: now_secs(), login: login_item::status(), watcher_running, force_offer, switching, desktop_profiles: Default::default(), desktop_link: false };
             menu::error_menu(&e.to_string(), &ctx)
         }
     }
@@ -335,6 +337,7 @@ impl App {
             }
             // The worker never sees it until the user confirms.
             Action::LogOut(id) => self.ask_to_log_out(&id),
+            Action::EnableDefaultLink => self.ask_to_link_default(),
             other => self.confirmed(other),
         }
     }
@@ -346,6 +349,25 @@ impl App {
         let keeps_folder = claude_desktop::manage::releases_original_folder(&self.paths, id);
         if confirm::ask(&format!("Log out {label}?"), &menu::log_out_detail(&label, keeps_folder), "Log out") {
             self.confirmed(Action::LogOut(id.to_string()));
+        }
+        self.refresh();
+    }
+
+    /// Ask before Claude is quit and its default folder is replaced by a link. "Make it open" is not the
+    /// default button, so Return cancels.
+    fn ask_to_link_default(&mut self) {
+        // The dialog names the account the link will point at: the bound one, or the active one when the
+        // bound account cannot be used.
+        let label = Config::load(&self.paths)
+            .ok()
+            .and_then(|c| {
+                let linked = claude_desktop::manage::planned_link_account(&self.paths).or_else(|| c.surfaces.claude_desktop.account_id().map(str::to_string));
+                linked.map(|id| menu::label_of(&c, &id))
+            })
+            .unwrap_or_else(|| "the bound account".to_string());
+        let detail = menu::enable_default_link_detail(&label);
+        if confirm::ask("Make the Dock open the bound account?", &detail, "Quit Claude and link") {
+            self.confirmed(Action::EnableDefaultLink);
         }
         self.refresh();
     }

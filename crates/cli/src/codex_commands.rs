@@ -1,12 +1,14 @@
-//! Codex-specific commands: `add openai`, `repair codex`, `shell-init`.
+//! Codex-specific commands: `add openai`, `repair codex`, `shell-init`, `codex-home`, `codex-shim`.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use agent_switch_core::adapters::chatgpt_desktop::ChatgptDesktop;
 use agent_switch_core::adapters::codex::{self, Copy};
+use agent_switch_core::codex_shim::{self, Change, Removal, Status};
 use agent_switch_core::config::{mask_email, Config};
 use agent_switch_core::macos_apps::SystemApps;
+use agent_switch_core::paths::Paths;
 use agent_switch_core::{Error, Result};
 
 use crate::commands::{AddOptions, App};
@@ -95,6 +97,45 @@ pub fn codex_home() -> Result<i32> {
     let config = Config::load(&app.paths)?;
     if let Some(home) = codex::cli_home(&app.paths, &config) {
         println!("{}", home.display());
+    }
+    Ok(0)
+}
+
+/// `agent-switch codex-shim install|uninstall|status [--dry-run]`.
+pub fn codex_shim(action: &str, dry_run: bool) -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let launcher = codex_shim::launcher_path(&paths);
+    let would = if dry_run { "would be " } else { "" };
+    match action {
+        "install" => {
+            let cli = std::env::current_exe().ok().filter(|p| p.is_absolute());
+            match codex_shim::install(&paths, cli.as_deref(), dry_run)? {
+                Change::Installed { original } => {
+                    println!("codex-shim: {would}installed at {}", launcher.display());
+                    match original {
+                        Some(t) => println!("  the original link to {t} {}saved; `agent-switch codex-shim uninstall` puts it back", if dry_run { "would be " } else { "is " }),
+                        None => println!("  there was no launcher before; `agent-switch codex-shim uninstall` removes the wrapper"),
+                    }
+                }
+                Change::Refreshed => println!("codex-shim: the wrapper at {} {would}written again", launcher.display()),
+                Change::Unchanged => println!("codex-shim: already installed at {}; nothing changed", launcher.display()),
+            }
+            if Config::load(&paths).is_ok_and(|c| codex::cli_home(&paths, &c).is_none()) {
+                println!("  note: codex-cli shares ~/.codex now, so the wrapper changes nothing until the CLI has its own account");
+            }
+        }
+        "uninstall" => match codex_shim::uninstall(&paths, dry_run)? {
+            Removal::Restored { target } => println!("codex-shim: {would}removed; {} {would}link{} to {target} again", launcher.display(), if dry_run { "" } else { "s" }),
+            Removal::Removed => println!("codex-shim: {would}removed; there was no original launcher to restore"),
+            Removal::NotInstalled => println!("codex-shim: not installed; nothing changed"),
+        },
+        "status" => match codex_shim::status(&paths)? {
+            Status::Installed { outdated: false } => println!("codex-shim: installed at {}", launcher.display()),
+            Status::Installed { outdated: true } => println!("codex-shim: an older wrapper is installed at {}; run `agent-switch codex-shim install` to refresh it", launcher.display()),
+            Status::NotInstalled { launcher_is } => println!("codex-shim: not installed ({} is {launcher_is})", launcher.display()),
+            Status::Replaced { launcher_is } => println!("codex-shim: replaced ({} is now {launcher_is}); run `agent-switch codex-shim install`", launcher.display()),
+        },
+        other => return Err(Error::Invalid(format!("unknown codex-shim action `{other}`; use install, uninstall or status"))),
     }
     Ok(0)
 }

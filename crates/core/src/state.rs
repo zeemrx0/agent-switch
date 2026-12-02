@@ -50,6 +50,49 @@ impl Pending {
     }
 }
 
+/// What the self-check last found wrong on a surface that is still wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// The surface differs from its account; a repair is running, waiting for the app to be idle, or retrying.
+    Repairing,
+    /// The account is signed out on the surface; only the user can fix that.
+    NeedsSignIn,
+    /// Repairs kept failing, or the cause needs a person.
+    NeedsAttention,
+}
+
+/// The unresolved problem of one surface. It lives in `state.json` so the menu can show reality, and so the
+/// retry schedule and the single escalation survive a restart. A surface that matches its account has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub status: HealthStatus,
+    /// What differs, in words.
+    pub detail: String,
+    pub since: u64,
+    /// Failed repairs in a row (or sightings of a problem only the user can fix).
+    #[serde(default)]
+    pub failures: u32,
+    /// Nothing is checked again before this time (unix seconds).
+    #[serde(default)]
+    pub retry_at: u64,
+    /// The one notification for this problem has gone out (a failed or recurring repair, or something only the
+    /// user can fix).
+    #[serde(default)]
+    pub escalated: bool,
+    /// When the repair began to wait for an app or a lock, in an unbroken run of waits. Any other outcome ends the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<u64>,
+    /// The notification about a long wait has gone out. It is separate from `escalated`, so a wait never uses up
+    /// the later "could not repair" notification.
+    #[serde(default)]
+    pub wait_announced: bool,
+    /// The account the surface should have shown when the problem was recorded. A problem recorded for
+    /// another account is stale: the binding changed since, so the surface is looked at afresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
 /// Whether a usage reading could be taken. Only `Dead` quarantines an account.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -176,6 +219,11 @@ pub struct State {
     /// Recovery copies of live Claude logins that no saved account owned, as vault id -> unix seconds.
     /// At most `QUARANTINE_LIMIT` are kept; `doctor` lists them and `remove` deletes them.
     pub quarantine: BTreeMap<String, u64>,
+    /// Surfaces whose live state differs from their account, as the last self-check found them.
+    pub health: BTreeMap<SurfaceKind, Health>,
+    /// When the self-check last repaired each surface (recent entries only). A drift that comes back after
+    /// every repair is caught by counting these.
+    pub recent_repairs: BTreeMap<SurfaceKind, Vec<u64>>,
 }
 
 impl Default for State {
@@ -189,6 +237,8 @@ impl Default for State {
             refresh_inflight: BTreeMap::new(),
             refresh_halted_until: None,
             quarantine: BTreeMap::new(),
+            health: BTreeMap::new(),
+            recent_repairs: BTreeMap::new(),
         }
     }
 }

@@ -24,7 +24,7 @@ mod tests {
         let px = rgba();
         assert_eq!(px.len(), (SIZE * SIZE * 4) as usize);
         assert!(px.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
-        assert!(ALPHA.iter().any(|&a| a == 255));
+        assert!(ALPHA.contains(&255));
         for y in 0..SIZE as usize {
             for x in 0..SIZE as usize {
                 if x == 0 || y == 0 || x == SIZE as usize - 1 || y == SIZE as usize - 1 {

@@ -128,3 +128,75 @@ fn repair_dry_run_reports_without_changing_the_shallow_home() {
     let o = run(home.path(), &["repair", "claude"]);
     assert!(!o.status.success());
 }
+
+/// A fake Codex that prints the `CODEX_HOME` it was started with.
+fn fake_codex(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "#!/bin/sh\nprintf 'home=%s\\n' \"${CODEX_HOME-unset}\"\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Run the installed launcher with an empty environment except `HOME`, `PATH` and the given `CODEX_HOME`.
+fn launch(home: &Path, codex_home: Option<&Path>) -> String {
+    let mut launcher = Command::new("/bin/sh");
+    launcher.arg(home.join(".local/bin/codex")).env_clear().env("HOME", home).env("PATH", "/usr/bin:/bin");
+    if let Some(h) = codex_home {
+        launcher.env("CODEX_HOME", h);
+    }
+    String::from_utf8_lossy(&launcher.output().unwrap().stdout).trim().to_string()
+}
+
+#[test]
+fn codex_shim_installs_a_wrapper_that_follows_codex_home_and_uninstall_restores_the_link() {
+    let home = tempfile::tempdir().unwrap();
+    let real = home.path().join(".codex/packages/standalone/current/bin/codex");
+    fake_codex(&real);
+    let launcher = home.path().join(".local/bin/codex");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &launcher).unwrap();
+    let shallow = home.path().join(".agent-switch/codex-cli");
+    std::fs::create_dir_all(&shallow).unwrap();
+    write_config(home.path(), &format!("{ACCOUNTS}\n[surfaces]\nchatgpt-desktop = \"team-openai\"\ncodex-cli = \"personal-openai\"\n"));
+
+    let o = run(home.path(), &["codex-shim", "install", "--dry-run"]);
+    assert!(o.status.success() && text(&o).contains("would be installed"), "{}", text(&o));
+    assert!(launcher.is_symlink(), "a dry run changes nothing");
+
+    let o = run(home.path(), &["codex-shim", "install"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(launcher.is_file() && !launcher.is_symlink());
+    let o = run(home.path(), &["codex-shim", "status"]);
+    assert!(text(&o).starts_with("codex-shim: installed"), "{}", text(&o));
+    assert!(text(&run(home.path(), &["codex-shim", "install"])).contains("nothing changed"));
+
+    // The wrapper asks the agent-switch binary that installed it, so the real `codex-home` rule applies.
+    let want = format!("home={}", shallow.display());
+    assert_eq!(launch(home.path(), None), want);
+    assert_eq!(launch(home.path(), Some(&home.path().join(".codex"))), want);
+    let other = home.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_eq!(launch(home.path(), Some(&other)), format!("home={}", other.display()));
+
+    // Bound together: `codex-home` prints nothing, so CODEX_HOME stays unset.
+    write_config(home.path(), &format!("{ACCOUNTS}\n[surfaces]\nchatgpt-desktop = \"team-openai\"\ncodex-cli = \"team-openai\"\n"));
+    assert_eq!(launch(home.path(), None), "home=unset");
+
+    let o = run(home.path(), &["codex-shim", "uninstall"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(std::fs::read_link(&launcher).unwrap(), real);
+    assert!(text(&run(home.path(), &["codex-shim", "uninstall"])).contains("not installed"));
+    assert!(!run(home.path(), &["codex-shim", "frobnicate"]).status.success());
+}
+
+#[test]
+fn codex_shim_install_refuses_a_launcher_that_agent_switch_did_not_write() {
+    let home = tempfile::tempdir().unwrap();
+    fake_codex(&home.path().join(".codex/packages/standalone/current/bin/codex"));
+    let launcher = home.path().join(".local/bin/codex");
+    fake_codex(&launcher);
+    let before = std::fs::read_to_string(&launcher).unwrap();
+    let o = run(home.path(), &["codex-shim", "install"]);
+    assert!(!o.status.success() && text(&o).contains("will not overwrite"), "{}", text(&o));
+    assert_eq!(std::fs::read_to_string(&launcher).unwrap(), before);
+}

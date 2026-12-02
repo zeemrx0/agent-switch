@@ -9,7 +9,9 @@
 //!
 //! Dock and Spotlight launches always open the app's default folder. When the optional default-folder
 //! link is enabled (see `manage`), `apply` repoints that symlink at the active profile with a temporary
-//! link plus `rename`, and fails closed if the path has become a real folder.
+//! link plus `rename`, and fails closed if the path has become a real folder. A default folder that no
+//! account owns is moved aside to `claude-desktop/_original-default/` when the link is enabled, and moved
+//! back when it is disabled.
 //!
 //! Ported from Nemo-Illusionist/claude-code-account-switcher (MIT): `docs/desktop.md` (profile model),
 //! `src/desktop.rs` (`lastKnownAccountUuid`, launch), `src/desktop_runtime.rs` (runtime clone).
@@ -57,6 +59,10 @@ fn desktop_version_supported(version: &str) -> bool {
     have >= min
 }
 
+/// The words of the refusal for a quit that Claude vetoed with its own dialog. The self-check tells that refusal
+/// from one where agent-switch itself found a busy session, because a veto means a quit request went out.
+pub const VETO_MARK: &str = "Claude is asking whether to interrupt its work";
+
 const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
 const SQLITE3: &str = "/usr/bin/sqlite3";
 const CHROMIUM_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
@@ -77,6 +83,12 @@ pub fn profiles_root(paths: &Paths) -> PathBuf {
 
 pub fn backups_dir(paths: &Paths) -> PathBuf {
     paths.support_dir().join("backups")
+}
+
+/// Where `default-link enable` parks a default folder that no account owns. The name cannot be an account
+/// id, so it never collides with a managed profile.
+pub fn parked_default_dir(paths: &Paths) -> PathBuf {
+    profiles_root(paths).join("_original-default")
 }
 
 /// `fs::canonicalize`, or the path itself when it does not resolve.
@@ -139,12 +151,17 @@ pub struct Registry {
     pub version: u32,
     /// The default folder is a symlink that agent-switch keeps pointed at the active profile.
     pub link: bool,
+    /// Set while the link is on and the default folder had no owner: where `default-link enable` moved that
+    /// folder (a signed-out or unsaved account's data). `default-link disable` moves it back. It is never
+    /// deleted. An older agent-switch drops this field when it saves the file; use `parked` to read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parked_default: Option<PathBuf>,
     pub profiles: BTreeMap<String, ProfileEntry>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
-        Registry { version: 1, link: false, profiles: BTreeMap::new() }
+        Registry { version: 1, link: false, parked_default: None, profiles: BTreeMap::new() }
     }
 }
 
@@ -171,6 +188,16 @@ impl Registry {
         let text = serde_json::to_string_pretty(&reg).map_err(|e| Error::Config(e.to_string()))?;
         safe_write(&Self::file(paths), text.as_bytes(), &WriteOpts::secret())?;
         Ok(out)
+    }
+
+    /// Where the parked original folder is: the recorded path or, when an older build dropped the record
+    /// while the link is on, the folder at the usual parking place if it exists.
+    pub fn parked(&self, paths: &Paths) -> Option<PathBuf> {
+        if let Some(parked) = &self.parked_default {
+            return Some(parked.clone());
+        }
+        let usual = parked_default_dir(paths);
+        (self.link && usual.is_dir()).then_some(usual)
     }
 
     pub fn entry_for_dir(&self, dir: &Path) -> Option<(&String, &ProfileEntry)> {
@@ -497,7 +524,7 @@ impl ClaudeDesktop {
         let titles = if titles.is_empty() { "a session Claude reports as working".to_string() } else { titles.join(", ") };
         let notes: String = notes.iter().map(|n| format!(" Note: {n}.")).collect();
         format!(
-            "{}{titles}. Nothing was quit. Claude is asking whether to interrupt its work. Choose Cancel to keep \
+            "{}{titles}. Nothing was quit. {VETO_MARK}. Choose Cancel to keep \
              working. If you choose Quit anyway or Wait, Claude closes but is not switched; run the switch again \
              afterwards. Or add --force (CLI) or use Switch anyway in the menu where offered to end it now and lose it.{notes}",
             session_mirror::BUSY_PREFIX
@@ -537,6 +564,18 @@ impl ClaudeDesktop {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// What a Dock launch opens while Claude is not running: the profile that the managed default-folder link
+/// points at, or else the default folder itself.
+fn not_running_note(paths: &Paths, default: &Path) -> String {
+    if let (Ok(registry), Ok(LinkState::Symlink(to))) = (Registry::load(paths), link_state(default)) {
+        if registry.link {
+            let owner = registry.entry_for_dir(&to).map_or_else(|| to.display().to_string(), |(id, _)| format!("the profile of `{id}`"));
+            return format!("not running; the default folder links to {owner}");
+        }
+    }
+    "not running; shows the default folder".to_string()
 }
 
 /// `open -n -b <id> --args --user-data-dir=<absolute path>`. A `~` after `=` is not expanded, so the path
@@ -593,7 +632,7 @@ impl Surface for ClaudeDesktop {
         let account = config.as_ref().and_then(|c| c.accounts.iter().find(|a| a.uuid.as_deref() == Some(uuid.as_str())));
         let mut notes = Vec::new();
         if running.is_empty() {
-            notes.push("not running; shows the default folder".to_string());
+            notes.push(not_running_note(env.paths, &default));
         }
         if running.len() > 1 {
             notes.push(format!("{} instances running", running.len()));
@@ -770,6 +809,36 @@ fn mirror_checks(env: &Env, out: &mut Vec<Check>) {
     }
 }
 
+const LAUNCHER_MODE: &str = "the default folder is a real folder (launcher mode: use Open Claude or `switch --restart`)";
+
+/// The default folder is a real folder. A Dock or Spotlight launch opens it, so it should be the signed-in
+/// profile of the account bound to Claude Desktop; if it is not, the user sees Claude signed out (or on
+/// another account) although the bound account is signed in.
+fn launcher_check(registry: &Registry, config: Option<&Config>, bound: Option<&str>, default: &Path) -> Check {
+    let Some(bound) = bound else { return check(Level::Ok, LAUNCHER_MODE) };
+    let owner = registry.entry_for_dir(default).map(|(id, _)| id.clone());
+    let signed_in = owner.as_deref() == Some(bound) && {
+        let entry = &registry.profiles[bound];
+        config.and_then(|c| c.account(bound)).is_some_and(|a| check_profile(a, &entry.dir).is_ok_and(|s| s.is_valid()))
+    };
+    if signed_in {
+        return check(Level::Ok, LAUNCHER_MODE);
+    }
+    let enable = format!("run `agent-switch default-link enable` to link that folder to the bound account `{bound}` (it is backed up first)");
+    let (what, fix) = match owner {
+        Some(id) if id == bound => (format!("the profile of `{id}`, which is not signed in"), format!("sign in to `{id}` in Claude Desktop")),
+        Some(id) => (format!("the profile of `{id}`"), enable),
+        None => (format!("not a registered profile ({})", session_state(default, now_secs() as i64).describe()), enable),
+    };
+    check(
+        Level::Warn,
+        format!(
+            "a Dock or Spotlight launch opens {}, which is {what}, not the account bound to Claude Desktop (`{bound}`); {fix}",
+            default.display()
+        ),
+    )
+}
+
 pub fn doctor_checks(env: &Env) -> Vec<Check> {
     let mut out = Vec::new();
     match macos_apps::app_version(CLAUDE.bundle_path) {
@@ -806,17 +875,24 @@ pub fn doctor_checks(env: &Env) -> Vec<Check> {
     }
 
     let default = default_profile(env.paths);
+    let bound = config.as_ref().and_then(|c| c.surfaces.get(SurfaceKind::ClaudeDesktop).account_id().map(str::to_string));
     match (registry.link, link_state(&default)) {
         (true, Ok(LinkState::Symlink(to))) => {
-            let known = registry.profiles.values().any(|e| same_dir(&e.dir, &to));
-            out.push(check(
-                if known { Level::Ok } else { Level::Warn },
-                format!("the default folder is a link to {}{}", to.display(), if known { "" } else { " (not a registered profile)" }),
-            ));
+            let owner = registry.profiles.iter().find(|(_, e)| same_dir(&e.dir, &to)).map(|(id, _)| id.clone());
+            let parked_path = registry.parked(env.paths);
+            let lost = if registry.parked_default.is_none() && parked_path.is_some() { " (its record was lost, probably by an older agent-switch; found by its usual name)" } else { "" };
+            let parked = parked_path.as_ref().map(|p| format!("; the original folder is parked at {}{lost}", p.display())).unwrap_or_default();
+            let level = if owner.is_some() { Level::Ok } else { Level::Warn };
+            let what = owner.map_or_else(|| " (not a registered profile)".to_string(), |id| format!(" (the profile of `{id}`)"));
+            out.push(check(level, format!("the default folder is a link to {}{what}{parked}", to.display())));
+            if let Some(parked) = registry.parked_default.as_ref().filter(|p| !p.is_dir()) {
+                out.push(check(Level::Warn, format!("the parked original folder {} is missing; `agent-switch default-link disable` cannot put it back", parked.display())));
+            }
         }
         (true, Ok(_)) => out.push(check(Level::Fail, format!("the default-folder link is enabled but {} is not a symlink; switching refuses until it is fixed", default.display()))),
         (false, Ok(LinkState::Symlink(to))) => out.push(check(Level::Warn, format!("{} is a symlink to {} that agent-switch does not manage", default.display(), to.display()))),
-        (false, Ok(_)) => out.push(check(Level::Ok, "the default folder is a real folder (launcher mode: use Open Claude or `switch --restart`)")),
+        (false, Ok(LinkState::Real)) => out.push(launcher_check(&registry, config.as_ref(), bound.as_deref(), &default)),
+        (false, Ok(LinkState::Missing)) => out.push(check(Level::Ok, LAUNCHER_MODE)),
         (_, Err(e)) => out.push(check(Level::Warn, e.to_string())),
     }
     if let Ok(procs) = SystemApps.processes() {

@@ -5,6 +5,7 @@ pub mod adapters;
 pub mod apfs_clone;
 pub mod claude_statusline;
 pub mod codex_sessions;
+pub mod codex_shim;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -25,6 +26,7 @@ pub mod switch;
 pub mod token_refresh;
 pub mod usage;
 pub mod vault;
+pub mod verify;
 pub mod watcher;
 
 pub use error::{Error, Result};

@@ -6,7 +6,12 @@
 //!
 //! Quitting or restarting an app needs the user's consent. The watcher's adapter factory hands out adapters
 //! that can quit an app only while `consent` is set, and `consent` is set only around a call that answers a
-//! click (`Action::Relaunch`). An automatic pass therefore cannot quit Claude or ChatGPT.
+//! click (`Action::Relaunch`). An automatic switch therefore cannot quit Claude or ChatGPT; it asks first.
+//!
+//! The self-check is the one exception, and only for Claude Desktop. Its adapter may quit and reopen that
+//! app, but still refuses a session that is mid-reply: the repair waits and tries again. The self-check never
+//! quits ChatGPT Desktop. It repairs that app once the user has closed it, and a click on the checked item
+//! (which sets `consent`) is what quits and reopens it.
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,8 +25,9 @@ use agent_switch_core::adapters::claude_code::ClaudeCode;
 use agent_switch_core::adapters::claude_desktop::manage::{RemovePlan, REFUSAL_LINK_ON, REFUSAL_LINK_POINTS, REFUSAL_RUNNING};
 use agent_switch_core::adapters::claude_desktop::{self, ClaudeDesktop};
 use agent_switch_core::adapters::surface_for;
+use agent_switch_core::codex_shim::{self, Change};
 use agent_switch_core::config::{Binding, Config, SurfaceKind};
-use agent_switch_core::macos_apps::SystemApps;
+use agent_switch_core::macos_apps::{QuitOpts, SystemApps};
 use agent_switch_core::paths::Paths;
 use agent_switch_core::security_cli::SecurityCli;
 use agent_switch_core::state::now_secs;
@@ -29,11 +35,14 @@ use agent_switch_core::surface::{Env, Surface};
 use agent_switch_core::usage::LiveApi;
 use agent_switch_core::vault::Vault;
 use agent_switch_core::watcher::{Event, Relaunch, Watcher};
-use agent_switch_core::{switch, Error, Result};
+use agent_switch_core::{switch, verify, Error, Result};
 
 use crate::add_account::{self, Flow};
 use crate::first_launch::{self, Outcome};
 use crate::menu::{label_of, provider_title, surface_name, switch_target, Action};
+
+/// How long `default-link enable` waits before it asks Claude to quit again.
+const DEFAULT_LINK_REASK: Duration = Duration::from_secs(2);
 
 pub enum Cmd {
     Do(Action),
@@ -120,6 +129,15 @@ fn claude_desktop_surface(force: Option<&str>) -> ClaudeDesktop {
     }
 }
 
+/// The adapter of the background self-check. Claude Desktop may be quit (never mid-reply). ChatGPT Desktop
+/// may not: its adapter refuses while the app runs, and the check waits for the app to close.
+fn background_repair_surface(kind: SurfaceKind) -> Box<dyn Surface> {
+    match kind {
+        SurfaceKind::ChatgptDesktop => surface_for(kind),
+        other => consenting_surface(other),
+    }
+}
+
 /// An adapter that may quit and reopen its app, because the user clicked for it.
 fn consenting_surface(kind: SurfaceKind) -> Box<dyn Surface> {
     match kind {
@@ -152,6 +170,14 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
             surface_for(kind)
         }
     };
+    // A click on a checked item sets `consent`, and only then may the check quit ChatGPT.
+    let repair = |kind: SurfaceKind| -> Box<dyn Surface> {
+        if consent.get() {
+            consenting_surface(kind)
+        } else {
+            background_repair_surface(kind)
+        }
+    };
     let mut watcher = match Watcher::start(&env, &api, &factory) {
         Ok(w) => w,
         Err(Error::LockBusy(m)) => {
@@ -167,6 +193,7 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
         let report = report.clone();
         watcher.on_event(move |e| report(Report::Event(e.clone())));
     }
+    watcher.self_heal(&repair, Box::new(SystemApps), agent_switch_path(&paths));
     let _ = ready.send(Ok(()));
 
     // Only the copy that holds the watcher lock gets here, so a second copy never takes the first launch.
@@ -200,7 +227,7 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
             Ok(Cmd::Do(action)) => {
                 let wakes_watcher = matches!(action, Action::SetSurfaceAuto(_, true));
                 let forceable = forceable_kind(&action);
-                let confirmed = matches!(action, Action::LogOut(_));
+                let confirmed = matches!(action, Action::LogOut(_) | Action::EnableDefaultLink);
                 let switch = switch_target(&action);
                 let outcome = catch_unwind(AssertUnwindSafe(|| job.handle(action)));
                 match outcome {
@@ -230,12 +257,22 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
     report(Report::Exited(reason));
 }
 
+/// The `agent-switch` executable that a Codex wrapper calls: the one next to this app, else one installed
+/// on the machine.
+fn agent_switch_path(paths: &Paths) -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("agent-switch")))
+        .filter(|p| p.is_file())
+        .or_else(|| codex_shim::find_cli(paths))
+}
+
 /// The surface (and, for an account click, the account) of a click whose busy refusal can be forced from
 /// the menu. A refused account click is rolled back to the previous binding, so the offer must name the
 /// account for "Switch anyway" to switch to it.
 fn forceable_kind(action: &Action) -> Option<(SurfaceKind, Option<String>)> {
     match action {
-        Action::RelaunchApp(kind @ SurfaceKind::ClaudeDesktop) => Some((*kind, None)),
+        Action::RelaunchApp(kind @ SurfaceKind::ClaudeDesktop) | Action::Verify(kind @ SurfaceKind::ClaudeDesktop) => Some((*kind, None)),
         Action::SwitchApp(kind @ SurfaceKind::ClaudeDesktop, id) => Some((*kind, Some(id.clone()))),
         Action::ForceRelaunch { kind: kind @ SurfaceKind::ClaudeDesktop, account, .. } => Some((*kind, account.clone())),
         _ => None,
@@ -271,6 +308,32 @@ fn settle_pick(paths: &Paths, kind: SurfaceKind, id: &str, label: &str, switched
 }
 
 impl Job<'_> {
+    /// After a pick for the Codex CLI: when the CLI now has its own home, make sure the `codex` launcher is the
+    /// wrapper that gives it that login. Does nothing after `codex-shim uninstall` (only `codex-shim install`
+    /// or a click on the checked Codex CLI item lifts that), and a pick for the ChatGPT app never installs it.
+    /// Returns the line for `menubar.log`, or `None` when there is nothing to say. A failure is only logged;
+    /// it never blocks the switch.
+    fn ensure_codex_shim(&self, kind: SurfaceKind) -> Option<String> {
+        if kind != SurfaceKind::CodexCli {
+            return None;
+        }
+        let config = Config::load(self.env.paths).ok()?;
+        let cli = agent_switch_path(self.env.paths);
+        let launcher = codex_shim::launcher_path(self.env.paths);
+        match codex_shim::ensure_auto(self.env.paths, &config, cli.as_deref()) {
+            Ok(None | Some(Change::Unchanged)) => None,
+            Ok(Some(Change::Installed { .. })) => Some(format!("codex wrapper installed at {}: the Codex CLI uses its own login", launcher.display())),
+            Ok(Some(Change::Refreshed)) => Some(format!("codex wrapper at {} was written again", launcher.display())),
+            Err(e) => Some(format!("codex wrapper not installed at {}: {e}", launcher.display())),
+        }
+    }
+
+    fn note_codex_shim(&self, kind: SurfaceKind) {
+        if let Some(line) = self.ensure_codex_shim(kind) {
+            crate::log_line(&line);
+        }
+    }
+
     /// Point the app at `id` and restart it. The caller holds the user's consent for the restart.
     /// `force` holds the session titles the user agreed to end (Claude Desktop). When `rollback` is set and
     /// the switch is refused or fails before the app is touched, the binding goes back to it.
@@ -317,8 +380,9 @@ impl Job<'_> {
         let previous = Config::load(paths)?.surfaces.get(kind).clone();
         let config = switch::bind(paths, kind, Binding::Account(id.to_string()))?;
         let label = label_of(&config, id);
-        let mirrored = settle_pick(paths, kind, id, &label, self.switch_and_restart(&config, kind, id, force, Some(&previous)))?;
-        Ok(Some(on_account(kind, &label, mirrored)))
+        let settled = settle_pick(paths, kind, id, &label, self.switch_and_restart(&config, kind, id, force, Some(&previous)));
+        self.note_codex_shim(kind);
+        Ok(Some(on_account(kind, &label, settled?)))
     }
 
     fn relaunch_bound(&self, kind: SurfaceKind, force: Option<&str>) -> Result<Option<String>> {
@@ -349,6 +413,19 @@ impl Job<'_> {
         Ok(said)
     }
 
+    /// Make the default folder a link to the bound (else active) account's profile, like `agent-switch
+    /// default-link enable`: Claude quits, the folder is backed up and verified, then moved aside. Only a click that the
+    /// user confirmed in a dialog reaches this. The text starts with the verdict, so a cut-off keeps it.
+    fn enable_default_link(&self) -> Result<String> {
+        let paths = self.env.paths;
+        let report = claude_desktop::manage::enable_default_link(self.env, &SystemApps, &QuitOpts::default(), DEFAULT_LINK_REASK, false)
+            .map_err(|e| Error::Invalid(format!("The Dock launch was not changed: {e}")))?;
+        if !report.changed {
+            return Ok(format!("Nothing changed: {}.", report.notes.join("; ").trim_end_matches('.')));
+        }
+        Ok(dock_link_message(&Config::load(paths)?, &report))
+    }
+
     /// Do what a click asked for. `Ok(Some(text))` is a message for the user.
     fn handle(&mut self, action: Action) -> Result<Option<String>> {
         let paths = self.env.paths;
@@ -356,6 +433,7 @@ impl Job<'_> {
             Action::Bind(kind, binding) => {
                 // The user's pick: bound and made the first priority, even if the activation below fails.
                 let config = switch::choose(paths, kind, binding.clone())?;
+                self.note_codex_shim(kind);
                 let Some(id) = binding.account_id() else {
                     return Ok(Some(format!("{} is unmanaged now; agent-switch will not touch it.", surface_name(kind))));
                 };
@@ -397,6 +475,7 @@ impl Job<'_> {
                 let opened = claude_desktop::open_account_profile(&SystemApps, paths, &id)?;
                 Ok(Some(if opened { format!("Opened Claude on {label}.") } else { format!("Claude is already open on {label}.") }))
             }
+            Action::EnableDefaultLink => self.enable_default_link().map(Some),
             Action::AddAccount(provider) => {
                 add_account::open_terminal(paths, provider, Flow::New)?;
                 Ok(Some(format!("Opened Terminal to add a {} account.", provider_title(provider))))
@@ -420,8 +499,32 @@ impl Job<'_> {
                     Relaunch::Stale(why) => format!("Nothing changed: {why}."),
                 }))
             }
+            Action::Verify(kind) => {
+                // The click is the user's consent to quit the app, ChatGPT included.
+                self.consent.set(true);
+                let result = self.verify(kind);
+                self.consent.set(false);
+                result.map(Some)
+            }
             Action::SetLoginItem(_) | Action::Quit => Ok(None), // handled on the UI thread
         }
+    }
+
+    /// The click on a "Use for ..." item that is already checked: look at the surface now and repair what
+    /// differs. The text is the result for the notice line. A repair that waits or fails is an error, so the
+    /// click is not mistaken for a success, and a busy Claude session reaches the "Switch anyway" offer.
+    fn verify(&mut self, kind: SurfaceKind) -> Result<String> {
+        let outcome = self.watcher.verify_now(kind, now_secs())?;
+        verdict(kind, outcome)
+    }
+}
+
+/// The message of a check: the text for a surface that is right or was repaired, an error for one that is not.
+fn verdict(kind: SurfaceKind, outcome: verify::Outcome) -> Result<String> {
+    let said = outcome.summary(kind);
+    match outcome {
+        verify::Outcome::Unmanaged | verify::Outcome::Verified { .. } | verify::Outcome::Repaired { .. } => Ok(said),
+        verify::Outcome::Deferred(_) | verify::Outcome::Failed(_) | verify::Outcome::Recurring(_) | verify::Outcome::NeedsUser { .. } => Err(Error::Invalid(said)),
     }
 }
 
@@ -430,7 +533,9 @@ fn desktop_refusal(label: &str, cause: Error) -> Error {
     let Error::Invalid(text) = &cause else { return cause };
     if text.contains(REFUSAL_LINK_ON) {
         Error::Invalid(format!("Claude's default folder is linked to {label}'s data (default-link is on). Run `agent-switch default-link disable` in Terminal, then log out {label} again."))
-    } else if text.contains(REFUSAL_LINK_POINTS) || text.contains(REFUSAL_RUNNING) {
+    } else if text.contains(REFUSAL_LINK_POINTS) {
+        Error::Invalid(format!("Claude Desktop is using this account (the default folder is linked to its profile). Switch Claude Desktop to another account, or run `agent-switch default-link disable` in Terminal, then log out {label} again."))
+    } else if text.contains(REFUSAL_RUNNING) {
         Error::Invalid(format!("Claude Desktop is using this account. Switch Claude Desktop to another account and quit Claude, then log out {label} again."))
     } else {
         cause
@@ -444,6 +549,20 @@ fn not_logged_out(label: &str, cause: &Error) -> Error {
 }
 
 /// "Claude Desktop is on Team." plus the session-mirroring result when there is one.
+/// What the user reads after the Dock link was made. It names the account the link actually points at,
+/// which can be the active one when the bound account could not be used.
+fn dock_link_message(config: &Config, report: &claude_desktop::manage::LinkReport) -> String {
+    let linked = report.linked.as_deref().map_or_else(|| "the linked account".to_string(), |id| label_of(config, id));
+    let mut said = format!("Dock and Spotlight now open Claude on {linked}. Claude was closed; open it from the Dock.");
+    if let Some(bound) = bound_account(config, SurfaceKind::ClaudeDesktop).ok().filter(|id| report.linked.as_deref().is_some_and(|l| l != id)) {
+        said.push_str(&format!(" {} is the bound account, but it was not usable, so the link follows the active one.", label_of(config, &bound)));
+    }
+    if let Some(parked) = &report.parked {
+        said.push_str(&format!(" The signed-out folder was backed up and parked at {}; `agent-switch default-link disable` puts it back.", parked.display()));
+    }
+    said
+}
+
 fn on_account(kind: SurfaceKind, label: &str, mirrored: Option<String>) -> String {
     match mirrored {
         Some(m) => format!("{} is on {label}. {m}", surface_name(kind)),
@@ -676,6 +795,9 @@ mod tests {
             let said = desktop_refusal("Alpha", in_use).to_string();
             assert!(said.contains("Claude Desktop is using this account") && said.contains("log out Alpha again") && !said.contains("remove"), "{said}");
         }
+        let pointed = Error::Invalid(format!("the Claude default folder /x {REFUSAL_LINK_POINTS} `a`. Switch first"));
+        let said = desktop_refusal("Alpha", pointed).to_string();
+        assert!(said.contains("default folder is linked to its profile") && said.contains("agent-switch default-link disable"), "{said}");
         let linked = Error::Invalid(format!("`a` owns Claude Desktop's original data folder, and {REFUSAL_LINK_ON}. Turn default-link off first"));
         let said = desktop_refusal("Alpha", linked).to_string();
         assert!(said.contains("default-link is on") && said.contains("agent-switch default-link disable") && said.contains("log out Alpha again"), "{said}");
@@ -739,6 +861,27 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_link_is_refused_with_the_reason_before_claude_is_touched() {
+        use agent_switch_core::adapters::claude_desktop::{default_profile, link_state, LinkState, Registry};
+        let h = home();
+        with_job(&h, |job| {
+            // No default folder at all.
+            let err = job.handle(Action::EnableDefaultLink).unwrap_err().to_string();
+            assert!(err.starts_with("The Dock launch was not changed: ") && err.contains("does not exist"), "{err}");
+
+            // A real default folder that no account owns, and no account bound to Claude Desktop.
+            let default = default_profile(&h.paths);
+            std::fs::create_dir_all(&default).unwrap();
+            std::fs::write(default.join("config.json"), b"keep me").unwrap();
+            let err = job.handle(Action::EnableDefaultLink).unwrap_err().to_string();
+            assert!(err.starts_with("The Dock launch was not changed: ") && err.contains("no account bound"), "{err}");
+            assert_eq!(link_state(&default).unwrap(), LinkState::Real);
+            assert_eq!(std::fs::read(default.join("config.json")).unwrap(), b"keep me");
+            assert!(!Registry::load(&h.paths).unwrap().link);
+        });
+    }
+
+    #[test]
     fn logging_out_an_unknown_account_changes_nothing() {
         let h = home();
         with_job(&h, |job| {
@@ -746,6 +889,194 @@ mod tests {
             assert!(err.contains("was not logged out") && err.contains("nope"), "{err}");
             assert_eq!(Config::load(&h.paths).unwrap().accounts.len(), 2);
         });
+    }
+
+    /// Two OpenAI accounts: the app on `team`, the CLI on `personal` (its own home), and a fake Codex binary.
+    fn own_home_setup(h: &Home) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut config = Config::load(&h.paths).unwrap();
+        for id in ["team", "personal"] {
+            config.add_account(Account { id: id.into(), provider: Provider::Openai, label: id.into(), email: None, uuid: None }).unwrap();
+        }
+        config.bind(SurfaceKind::ChatgptDesktop, Binding::parse("team")).unwrap();
+        config.bind(SurfaceKind::CodexCli, Binding::parse("personal")).unwrap();
+        config.save(&h.paths).unwrap();
+        let real = h.paths.home().join(".codex/packages/standalone/current/bin/codex");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_cli_with_its_own_home_gets_the_codex_wrapper_and_a_second_pick_changes_nothing() {
+        let h = home();
+        own_home_setup(&h);
+        with_job(&h, |job| {
+            let said = job.ensure_codex_shim(SurfaceKind::CodexCli).unwrap();
+            assert!(said.contains("codex wrapper installed"), "{said}");
+            assert!(matches!(codex_shim::status(&h.paths).unwrap(), codex_shim::Status::Installed { outdated: false }));
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::CodexCli), None, "a second pick changes nothing");
+            // Other surfaces never touch the launcher.
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::ChatgptDesktop), None);
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::ClaudeCli), None);
+        });
+    }
+
+    #[test]
+    fn a_pick_never_reinstalls_a_wrapper_the_user_removed_and_a_chatgpt_pick_never_installs_one() {
+        let h = home();
+        own_home_setup(&h);
+        with_job(&h, |job| {
+            // The app's pick is no request for the wrapper.
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::ChatgptDesktop), None);
+            assert!(std::fs::symlink_metadata(codex_shim::launcher_path(&h.paths)).is_err(), "nothing was written");
+
+            job.ensure_codex_shim(SurfaceKind::CodexCli).unwrap();
+            codex_shim::uninstall(&h.paths, false).unwrap();
+            assert!(codex_shim::declined(&h.paths));
+            std::fs::remove_file(codex_shim::launcher_path(&h.paths)).ok();
+            // Picking an account for either surface honours the opt-out and keeps it.
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::CodexCli), None);
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::ChatgptDesktop), None);
+            assert!(codex_shim::declined(&h.paths), "the opt-out stays");
+            assert!(std::fs::symlink_metadata(codex_shim::launcher_path(&h.paths)).is_err());
+
+            // `codex-shim install` is a request, and ends the opt-out.
+            codex_shim::install(&h.paths, None, false).unwrap();
+            assert!(!codex_shim::declined(&h.paths));
+        });
+    }
+
+    #[test]
+    fn binding_the_codex_cli_honours_the_opt_out_of_the_wrapper() {
+        let h = home();
+        own_home_setup(&h);
+        Config::update(&h.paths, |c| c.bind(SurfaceKind::CodexCli, Binding::Unmanaged)).unwrap();
+        std::fs::create_dir_all(h.paths.support_dir()).unwrap();
+        std::fs::write(h.paths.support_dir().join("codex-shim-declined"), "").unwrap();
+        with_job(&h, |job| {
+            // The binding is saved even when activating fails (the fake keychain holds no login).
+            let _ = job.handle(Action::Bind(SurfaceKind::CodexCli, Binding::parse("personal")));
+        });
+        assert_eq!(Config::load(&h.paths).unwrap().surfaces.codex_cli, Binding::parse("personal"));
+        assert!(codex_shim::declined(&h.paths));
+        assert!(std::fs::symlink_metadata(codex_shim::launcher_path(&h.paths)).is_err(), "no wrapper came back");
+    }
+
+    #[test]
+    fn a_cli_that_shares_the_app_home_leaves_the_launcher_alone() {
+        let h = home();
+        own_home_setup(&h);
+        Config::update(&h.paths, |c| c.bind(SurfaceKind::CodexCli, Binding::parse("team"))).unwrap();
+        with_job(&h, |job| {
+            assert_eq!(job.ensure_codex_shim(SurfaceKind::CodexCli), None);
+        });
+        assert!(std::fs::symlink_metadata(codex_shim::launcher_path(&h.paths)).is_err());
+    }
+
+    #[test]
+    fn a_wrapper_that_cannot_be_installed_is_reported_for_the_log_and_never_fails_the_pick() {
+        let h = home();
+        own_home_setup(&h);
+        std::fs::remove_file(h.paths.home().join(".codex/packages/standalone/current/bin/codex")).unwrap();
+        with_job(&h, |job| {
+            let said = job.ensure_codex_shim(SurfaceKind::CodexCli).unwrap();
+            assert!(said.contains("codex wrapper not installed") && said.contains("install Codex first"), "{said}");
+        });
+    }
+
+    fn link_report(linked: Option<&str>, parked: Option<&str>) -> claude_desktop::manage::LinkReport {
+        claude_desktop::manage::LinkReport {
+            changed: true,
+            dry_run: false,
+            default: "/d".into(),
+            target: "/t".into(),
+            linked: linked.map(str::to_string),
+            moved_to: None,
+            backup: None,
+            parked: parked.map(Into::into),
+            stats: None,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_dock_link_message_names_the_account_the_link_points_at() {
+        let h = home();
+        let mut config = Config::load(&h.paths).unwrap();
+        config.bind(SurfaceKind::ClaudeDesktop, Binding::parse("a")).unwrap();
+
+        let said = dock_link_message(&config, &link_report(Some("a"), None));
+        assert!(said.starts_with("Dock and Spotlight now open Claude on A.") && !said.contains("not usable") && !said.contains("parked"), "{said}");
+
+        // The bound account could not be used, so the link follows another one. The text must not claim A.
+        let said = dock_link_message(&config, &link_report(Some("b"), Some("/p/_original-default")));
+        assert!(said.starts_with("Dock and Spotlight now open Claude on B."), "{said}");
+        assert!(said.contains("A is the bound account, but it was not usable") && said.contains("parked at /p/_original-default"), "{said}");
+    }
+
+    #[test]
+    fn a_check_reports_a_right_or_repaired_surface_and_fails_for_one_that_is_still_wrong() {
+        let cli = SurfaceKind::ClaudeCli;
+        let ok = |o| verdict(cli, o).unwrap();
+        assert_eq!(ok(verify::Outcome::Verified { account: "a".into() }), "verified: claude-cli is on a");
+        assert!(ok(verify::Outcome::Repaired { account: "a".into(), fixed: vec!["the login moved".into()] }).starts_with("repaired claude-cli"));
+        assert!(ok(verify::Outcome::Unmanaged).contains("unmanaged"));
+        for bad in [
+            verify::Outcome::Failed("no".into()),
+            verify::Outcome::Recurring("it keeps coming back".into()),
+            verify::Outcome::NeedsUser { sign_in: true, detail: "signed out".into() },
+            verify::Outcome::Deferred("later".into()),
+        ] {
+            assert!(verdict(cli, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_check_that_waits_for_a_busy_claude_session_reaches_the_switch_anyway_offer() {
+        let busy = format!("{}Fix login. Nothing was quit; the session would end.", claude_desktop::session_mirror::BUSY_PREFIX);
+        let err = verdict(SurfaceKind::ClaudeDesktop, verify::Outcome::Deferred(busy)).unwrap_err().to_string();
+        assert_eq!(claude_desktop::session_mirror::busy_titles_in(&err).as_deref(), Some("Fix login"));
+        assert_eq!(forceable_kind(&Action::Verify(SurfaceKind::ClaudeDesktop)), Some((SurfaceKind::ClaudeDesktop, None)));
+        assert_eq!(forceable_kind(&Action::Verify(SurfaceKind::ClaudeCli)), None);
+    }
+
+    #[test]
+    fn a_click_on_a_checked_unmanaged_surface_changes_nothing_and_says_so() {
+        let h = home();
+        with_job(&h, |job| {
+            job.watcher.self_heal(&surface_for, Box::new(SystemApps), None);
+            let said = job.handle(Action::Verify(SurfaceKind::ClaudeCli)).unwrap().unwrap();
+            assert!(said.contains("unmanaged"), "{said}");
+        });
+    }
+
+    #[test]
+    fn only_a_click_gives_the_self_check_the_consent_to_quit_an_app() {
+        let h = home();
+        let env = Env { paths: &h.paths, vault: &h.vault };
+        let api = LiveApi::production();
+        let consent = Cell::new(false);
+        let factory = |k: SurfaceKind| surface_for(k);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let repair = |k: SurfaceKind| -> Box<dyn Surface> {
+            seen.borrow_mut().push(consent.get());
+            surface_for(k)
+        };
+        let mut watcher = Watcher::new(&env, &api, &factory);
+        watcher.self_heal(&repair, Box::new(SystemApps), None);
+        let mut job = Job { env: &env, consent: &consent, watcher };
+        job.handle(Action::Verify(SurfaceKind::ClaudeCli)).unwrap(); // unmanaged: nothing is read or changed
+        assert_eq!(*seen.borrow(), [true], "the adapter of a click is built with the consent");
+        assert!(!consent.get(), "the consent ends with the click");
+        assert_eq!(background_repair_surface(SurfaceKind::ChatgptDesktop).kind(), SurfaceKind::ChatgptDesktop);
+        assert_eq!(background_repair_surface(SurfaceKind::ClaudeDesktop).kind(), SurfaceKind::ClaudeDesktop);
+    }
+
+    #[test]
+    fn a_click_needs_the_self_check_to_be_set_up() {
+        let h = home();
+        with_job(&h, |job| assert!(job.handle(Action::Verify(SurfaceKind::ClaudeCli)).is_err()));
     }
 
     #[test]

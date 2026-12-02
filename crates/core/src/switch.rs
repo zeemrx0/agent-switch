@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::adapters::claude_desktop::manage::end_sign_in;
 use crate::config::{Account, Binding, Config, Provider, SurfaceKind};
 use crate::error::{Error, Result};
 use crate::locks::{lock_accounts, AccountLock};
@@ -25,9 +26,24 @@ fn checked_account<'a>(config: &'a Config, kind: SurfaceKind, id: &str) -> Resul
     Ok(account)
 }
 
+/// What `activate_checked` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    Done,
+    /// `still_wanted` said no once the locks were held (another switch landed first); nothing was changed.
+    Superseded,
+}
+
 /// Stage and apply `target` on `surface` under the account locks of the outgoing and incoming accounts.
 /// The switch is journaled only after `apply` succeeds, so a failed apply leaves `state.json` unchanged.
 pub fn activate(env: &Env, config: &Config, surface: &dyn Surface, target: &str) -> Result<()> {
+    activate_checked(env, config, surface, target, |_, _| true).map(|_| ())
+}
+
+/// Like `activate`, for a caller that decided on `target` before it waited for the locks (the self-check).
+/// Once the locks are held, the config and state are read again and `still_wanted` must still hold: a switch
+/// from the terminal that finished while this one waited would otherwise be written over.
+pub fn activate_checked(env: &Env, config: &Config, surface: &dyn Surface, target: &str, still_wanted: impl Fn(&Config, &State) -> bool) -> Result<Activation> {
     let kind = surface.kind();
     let account = checked_account(config, kind, target)?;
     let previous = State::load(env.paths)?.active(kind).map(str::to_string);
@@ -36,6 +52,9 @@ pub fn activate(env: &Env, config: &Config, surface: &dyn Surface, target: &str)
     ids.extend(previous.as_deref());
     let _locks = lock_accounts(env.paths, &ids, LOCK_TIMEOUT)?;
 
+    if !still_wanted(&Config::load(env.paths)?, &State::load(env.paths)?) {
+        return Ok(Activation::Superseded);
+    }
     let mut staged = surface.stage(env, account)?;
     staged.held = ids.iter().map(|id| id.to_string()).collect();
     surface.apply(env, staged)?;
@@ -44,28 +63,45 @@ pub fn activate(env: &Env, config: &Config, surface: &dyn Surface, target: &str)
             return;
         }
         s.record_switch(kind, target, now_secs());
-    })
+    })?;
+    release_new_profile(env.paths, kind);
+    Ok(Activation::Done)
+}
+
+/// A bind or a switch of Claude Desktop ends the wait for an account to be bound to the profile that
+/// "Set up for Desktop" just signed in: from now on the binding decides which profile is right. A marker
+/// that cannot be removed only keeps one instance out of the check until it exits, so it is logged.
+fn release_new_profile(paths: &Paths, kind: SurfaceKind) {
+    if kind == SurfaceKind::ClaudeDesktop {
+        if let Err(e) = end_sign_in(paths) {
+            eprintln!("agent-switch: cannot clear the new-profile marker of Claude Desktop: {e}");
+        }
+    }
 }
 
 /// Change the binding in `config.toml`. Activation is a separate step so a failed activation never
 /// loses the user's choice. The priority is left alone; `choose` is the user's pick.
 pub fn bind(paths: &Paths, kind: SurfaceKind, binding: Binding) -> Result<Config> {
-    Config::update(paths, |config| {
+    let config = Config::update(paths, |config| {
         config.bind(kind, binding)?;
         Ok(config.clone())
-    })
+    })?;
+    release_new_profile(paths, kind);
+    Ok(config)
 }
 
 /// The user picked `binding` for `kind`: bind it and, for an account, make it the first priority, in one
 /// write.
 pub fn choose(paths: &Paths, kind: SurfaceKind, binding: Binding) -> Result<Config> {
-    Config::update(paths, |config| {
+    let config = Config::update(paths, |config| {
         config.bind(kind, binding.clone())?;
         if let Some(id) = binding.account_id() {
             config.promote(kind, id)?;
         }
         Ok(config.clone())
-    })
+    })?;
+    release_new_profile(paths, kind);
+    Ok(config)
 }
 
 /// Make `id` the first priority of `kind` after the user switched to it by hand, so auto-switch returns to
@@ -275,6 +311,31 @@ mod tests {
         assert!(f.vault.get("quarantine-aaaa", "claude-oauth").unwrap().is_none());
         assert!(State::load(&f.paths).unwrap().quarantine.is_empty());
         assert!(!remove_quarantine(&f.paths, &f.vault, "quarantine-aaaa").unwrap());
+    }
+
+    #[test]
+    fn a_checked_activation_reads_the_target_again_after_the_locks_and_stands_down_when_it_changed() {
+        let f = fixture();
+        let env = Env { paths: &f.paths, vault: &f.vault };
+        let s = Fake::new(SurfaceKind::ClaudeCli);
+        // The decision was taken for `personal`; while the locks were awaited, the terminal bound `team`.
+        let wants_personal = |c: &Config, _: &State| c.surfaces.get(SurfaceKind::ClaudeCli).account_id() == Some("personal");
+        let mut config = f.config.clone();
+        config.bind(SurfaceKind::ClaudeCli, Binding::parse("personal")).unwrap();
+        config.save(&f.paths).unwrap();
+        assert_eq!(activate_checked(&env, &config, &s, "personal", wants_personal).unwrap(), Activation::Done);
+
+        bind(&f.paths, SurfaceKind::ClaudeCli, Binding::parse("team")).unwrap();
+        let before = State::load(&f.paths).unwrap();
+        assert_eq!(activate_checked(&env, &config, &s, "personal", wants_personal).unwrap(), Activation::Superseded);
+        assert_eq!(s.applied.lock().unwrap().len(), 1, "nothing was written the second time");
+        assert_eq!(State::load(&f.paths).unwrap(), before);
+
+        // The state is read again too: another switch moved the surface.
+        let wants_active_personal = |_: &Config, st: &State| st.active(SurfaceKind::ClaudeCli) == Some("personal");
+        State::update(&f.paths, |st| st.record_switch(SurfaceKind::ClaudeCli, "team", 5)).unwrap();
+        assert_eq!(activate_checked(&env, &config, &s, "personal", wants_active_personal).unwrap(), Activation::Superseded);
+        assert_eq!(s.applied.lock().unwrap().len(), 1);
     }
 
     #[test]
