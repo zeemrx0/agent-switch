@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use agent_switch_core::adapters::claude_code::ClaudeCode;
+use agent_switch_core::adapters::claude_code::{ClaudeCode, LiveUpdate};
 use agent_switch_core::config::mask_email;
 use agent_switch_core::{Error, Result};
 
@@ -37,6 +37,21 @@ pub fn run(opts: &AddOptions) -> Result<i32> {
     let _ = writeln!(out, "claude-cli: {verb} `{}` ({who}{plan})", done.id);
     if !done.dry_run && done.created {
         let _ = writeln!(out, "bind it with `agent-switch bind claude-cli {}`, or use it once with `agent-switch switch claude-cli {}`", done.id, done.id);
+    }
+    if !done.dry_run && !done.created {
+        // The login is saved. A failed update of Claude Code is reported, not an error.
+        match adapter.update_live(&env, &done.id)? {
+            Some(LiveUpdate::Updated) => {
+                let _ = writeln!(out, "claude-cli: now uses the saved login of `{}`", done.id);
+            }
+            Some(LiveUpdate::Current) => {
+                let _ = writeln!(out, "claude-cli: already uses the newest login of `{}`", done.id);
+            }
+            Some(LiveUpdate::Failed { error, command }) => {
+                let _ = writeln!(out, "claude-cli: the saved login was not put on Claude Code ({error}). Run `{command}` to retry");
+            }
+            None => {}
+        }
     }
     Ok(0)
 }

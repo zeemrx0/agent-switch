@@ -293,6 +293,19 @@ fn merge_login(live: Option<&Obj>, target_login: &Obj) -> Obj {
     merged
 }
 
+/// When the access token of `login` stops working, in milliseconds since the epoch.
+fn expires_at(login: &Obj) -> Option<u64> {
+    oauth_of(login).ok()?.get("expiresAt")?.as_u64()
+}
+
+/// True when `candidate` is a login of the same account that was issued after `current`. Both logins carry
+/// the expiry of their access token, which is a fixed lifetime after it was issued, so a later expiry is a
+/// later login whether it is a refresh of the same chain or a new sign-in. A login without an expiry cannot
+/// be compared, and is never newer.
+fn issued_after(candidate: &Obj, current: &Obj) -> bool {
+    matches!((expires_at(candidate), expires_at(current)), (Some(c), Some(l)) if c > l)
+}
+
 /// Drop `mcpOAuth` entries that hold neither an access nor a refresh token (Claude Code's rebuildable
 /// discovery cache). Returns whether anything was removed.
 fn prune_tokenless_mcp(login: &mut Obj) -> bool {
@@ -447,6 +460,8 @@ pub struct ClaudeCode {
     getenv: EnvFn,
     write_file: WriteFn,
     claude_bin: PathBuf,
+    /// `stage` identifies the live login without refreshing it. Set only for the update after `add`.
+    offline_identity: bool,
 }
 
 /// An account saved by `add`.
@@ -458,6 +473,17 @@ pub struct Imported {
     /// False when the account already existed and only its saved login was refreshed.
     pub created: bool,
     pub dry_run: bool,
+}
+
+/// What `add` did for Claude Code when the account it saved is the one Claude Code is signed in with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveUpdate {
+    /// Claude Code now holds the saved login.
+    Updated,
+    /// Claude Code already holds the newest login of the account; nothing was written to it.
+    Current,
+    /// The switch refused or failed. The saved login is safe; the command retries.
+    Failed { error: String, command: String },
 }
 
 /// Where `add` reads a login from.
@@ -484,6 +510,20 @@ impl ClaudeCode {
             getenv,
             write_file: Arc::new(|path, bytes| safe_write(path, bytes, &WriteOpts::secret())),
             claude_bin: PathBuf::from("claude"),
+            offline_identity: false,
+        }
+    }
+
+    /// This adapter, for activating a login that `add` just saved over an older live login of the same
+    /// account: `stage` does not refresh the live login, which is about to be replaced and may be dead.
+    fn for_added_login(&self) -> ClaudeCode {
+        ClaudeCode {
+            live: self.live.clone(),
+            profiles: self.profiles.clone(),
+            getenv: self.getenv.clone(),
+            write_file: self.write_file.clone(),
+            claude_bin: self.claude_bin.clone(),
+            offline_identity: true,
         }
     }
 
@@ -626,6 +666,21 @@ impl ClaudeCode {
                 Ok(probe_of(access, Err(Error::Invalid(error))))
             }
         }
+    }
+
+    /// Who owns the live login, without refreshing it. The profile endpoint answers when the access token
+    /// still works. When it cannot (the token expired or was revoked, or there is no network), the account
+    /// that `~/.claude.json` names counts, if it is `slot`'s account. Anything else stays unidentified, and
+    /// the switch then refuses.
+    fn probe_unrefreshed(&self, setup: &Setup, live: &Obj, slot: &ClaudeSlot) -> Result<Probe> {
+        let access = token(live, "accessToken")?;
+        let answer = self.profiles.profile(access);
+        if answer.is_ok() {
+            return Ok(probe_of(access, answer));
+        }
+        let named = self.oauth_account_in_config(setup).and_then(|a| a.get("accountUuid").and_then(Value::as_str).map(str::to_string));
+        let uuid = named.filter(|u| slot.account_uuid() == Some(u.as_str()));
+        Ok(Probe { access_fp: lineage_fingerprint(access), uuid, error: answer.err().map(|e| e.to_string()) })
     }
 
     /// Refresh the live login with its refresh token and write the rotated tokens back, keeping every other
@@ -772,10 +827,17 @@ impl ClaudeCode {
             }
         }
 
-        // The login that will be written: the target slot, or the live login when the target already owns it.
+        // The saved login of the live login's owner can be newer than the live one: `add` saved a fresh
+        // sign-in while Claude Code still holds the old login. Then the saved copy wins, and the live login
+        // is not saved back over it.
+        let saved_is_newer = matches!((&live, &owner_slot), (Some(l), Some((_, s))) if issued_after(&s.login, l));
+
+        // The login that will be written: the target slot, or the live login when the target already owns it
+        // and is not older than its saved copy.
         let owner_is_target = owner_account.as_deref() == Some(target_id);
         let target_login = match (&live, owner_is_target) {
-            (Some(l), true) => account_bound(l),
+            (Some(l), true) if !saved_is_newer => account_bound(l),
+            (_, true) => owner_slot.as_ref().map_or_else(|| target.login.clone(), |(_, s)| s.login.clone()),
             _ => target.login.clone(),
         };
         let mut merged = merge_login(live.as_ref(), &target_login);
@@ -795,7 +857,7 @@ impl ClaudeCode {
         })?;
 
         // Step 1 (continued): save the outgoing login back, so a refreshed token is not lost.
-        if let (Some(live_obj), Some((id, existing))) = (&live, &owner_slot) {
+        if let (Some(live_obj), Some((id, existing)), false) = (&live, &owner_slot, saved_is_newer) {
             let updated = ClaudeSlot::new(account_bound(live_obj), existing.oauth_account.clone());
             if updated != *existing {
                 env.vault.put(id, STORE, &updated.to_slot(now_secs())?)?;
@@ -928,6 +990,49 @@ impl ClaudeCode {
             })?;
         }
         Ok(result)
+    }
+
+    /// Put the saved login of account `id` into Claude Code's own storage when Claude Code is signed in as
+    /// `id` and holds an older login of it, as a switch to the same account does. Run after `import_login`,
+    /// so that a new sign-in does not stay in the vault while Claude Code keeps the old, possibly revoked,
+    /// login. The refusals of a switch apply: a live login that is not saved is never overwritten, and a live
+    /// copy that is newer than the saved one is kept and saved back. `None` when Claude Code is not signed in
+    /// as `id` (not managed by agent-switch, another account, or logged out).
+    pub fn update_live(&self, env: &Env, id: &str) -> Result<Option<LiveUpdate>> {
+        let config = Config::load(env.paths)?;
+        if config.surfaces.get(SurfaceKind::ClaudeCli).account_id().is_none() || State::load(env.paths)?.active(SurfaceKind::ClaudeCli) != Some(id) {
+            return Ok(None);
+        }
+        let setup = self.setup(env);
+        let (_, live_text) = self.read_live(&setup)?;
+        let Some(live) = live_text.as_deref().map(parse_login).transpose()? else { return Ok(None) };
+        if self.current_identity(env)?.and_then(|i| i.account_id).as_deref() != Some(id) {
+            return Ok(None);
+        }
+        let saved = env.vault.get(id, STORE)?.ok_or_else(|| Error::NotFound(format!("saved login for `{id}`")))?;
+        let saved_login = ClaudeSlot::parse(&saved.blob)?.login;
+        // The saved copy is what Claude Code holds already, as when `add` imported the live item itself.
+        if saved_login == account_bound(&live) {
+            return Ok(Some(LiveUpdate::Current));
+        }
+        let held = || -> Result<Option<String>> {
+            let (_, text) = self.read_live(&setup)?;
+            text.as_deref().map(parse_login).transpose()?.as_ref().map(fingerprint_of).transpose()
+        };
+        let command = format!("agent-switch switch claude-cli {id}");
+        // A saved login that is newer than the live one replaces it as it is. The live login is not
+        // refreshed first: it may be the reason for the new sign-in, and a refresh would only produce a
+        // copy that wins over the saved one.
+        let newer = issued_after(&saved_login, &live);
+        let activated = if newer {
+            crate::switch::activate(env, &config, &self.for_added_login(), id)
+        } else {
+            crate::switch::activate(env, &config, self, id)
+        };
+        if let Err(e) = activated {
+            return Ok(Some(LiveUpdate::Failed { error: e.to_string(), command }));
+        }
+        Ok(Some(if held()? == Some(saved.fingerprint) { LiveUpdate::Updated } else { LiveUpdate::Current }))
     }
 
     /// Log in a new account without logging out: run `claude` in a fresh `CLAUDE_CONFIG_DIR` and save the
@@ -1383,7 +1488,7 @@ impl Surface for ClaudeCode {
             .vault
             .get(&account.id, STORE)?
             .ok_or_else(|| Error::NotFound(format!("saved login for `{}`; run `agent-switch add claude-cli`", account.id)))?;
-        ClaudeSlot::parse(&slot.blob)?;
+        let target = ClaudeSlot::parse(&slot.blob)?;
 
         // Ask who owns the live login now, before any lock is held (network under locks is forbidden).
         let setup = self.setup(env);
@@ -1392,7 +1497,11 @@ impl Surface for ClaudeCode {
             let live = parse_login(&text)?;
             let fp = fingerprint_of(&live)?;
             if !self.saved_logins(env)?.iter().any(|s| s.fp == fp) {
-                probe = Some(self.probe_owner(env, &setup, &service, &live)?);
+                probe = Some(if self.offline_identity {
+                    self.probe_unrefreshed(&setup, &live, &target)?
+                } else {
+                    self.probe_owner(env, &setup, &service, &live)?
+                });
             }
         }
         let payload = serde_json::to_vec(&StagePayload { slot: slot.blob, probe }).map_err(|e| Error::Invalid(e.to_string()))?;

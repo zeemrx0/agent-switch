@@ -1368,3 +1368,262 @@ fn claude_json_splice_changes_only_the_identity_span() {
     let end_marker = text[start..].find("\n  }").map(|e| start + e + 4).unwrap();
     assert!(out.starts_with(&text[..start]) && out.ends_with(&text[end_marker..]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// add updates the login Claude Code holds
+// ---------------------------------------------------------------------------------------------
+
+const NEW_ITEM: &str = "Claude Code-credentials-0000feed";
+
+/// `personal` is the account Claude Code is signed in with, as `switch` or `bind` would leave it.
+fn personal_is_active(fx: &Fx) {
+    let mut config = fx.config();
+    config.bind(SurfaceKind::ClaudeCli, Binding::parse("personal")).unwrap();
+    config.save(&fx.paths).unwrap();
+    State::update(&fx.paths, |s| s.record_switch(SurfaceKind::ClaudeCli, "personal", 1)).unwrap();
+}
+
+fn with_expiry(mut o: Obj, expires_at: u64) -> Obj {
+    o.get_mut("claudeAiOauth").and_then(Value::as_object_mut).unwrap().insert("expiresAt".into(), json!(expires_at));
+    o
+}
+
+/// Save `new_login` as a new sign-in of `personal`, the way `add claude-cli --from-keychain-item` does.
+fn add_personal(fx: &Fx, new_login: &Obj) -> Imported {
+    fx.live.set(NEW_ITEM, USER, &compact_ascii(new_login).unwrap()).unwrap();
+    fx.profiles.know(&access(new_login), "u-personal");
+    let src = LoginSource { service: NEW_ITEM.into(), config_json: None };
+    fx.adapter().import_login(&fx.env(), &src, Some("personal"), None, false).unwrap()
+}
+
+fn update_personal(fx: &Fx) -> Option<LiveUpdate> {
+    fx.adapter().update_live(&fx.env(), "personal").unwrap()
+}
+
+#[test]
+fn a_newer_login_added_for_the_active_account_replaces_the_live_login_and_keeps_the_rest() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    let creds_file = fx.paths.home().join(".claude/.credentials.json");
+    std::fs::write(&creds_file, "old").unwrap();
+
+    let done = add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    assert!(!done.created);
+    assert!(fx.live_text().contains("ref-P1"), "adding alone leaves Claude Code on the old login");
+
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Updated));
+
+    let live = fx.live_obj();
+    assert_eq!((access(&live), token(&live, "refreshToken").unwrap()), ("acc-P9".to_string(), "ref-P9"));
+    assert_eq!(live["mcpOAuth"], serde_json::from_str::<Value>(MCP).unwrap(), "the machine's MCP logins stay");
+    assert_eq!(live["claudeAiOauth"]["expiresAt"], json!(9));
+    assert_eq!(parse_login(&std::fs::read_to_string(&creds_file).unwrap()).unwrap(), live, "an existing credentials file follows");
+    let json: Value = serde_json::from_str(&fx.claude_json()).unwrap();
+    assert_eq!((json["numStartups"].clone(), json["mcpServers"]["a"]["command"].clone()), (json!(5), json!("x")));
+    assert_eq!(token(&fx.slot("personal").login, "refreshToken").unwrap(), "ref-P9", "the saved login is not replaced by the old live one");
+
+    // Run again: nothing is left to do, and nothing is written.
+    fx.live.fail_every_set.store(true, Ordering::SeqCst);
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Current));
+}
+
+#[test]
+fn a_live_login_newer_than_the_added_one_stays_and_is_saved_back() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    // Claude Code refreshed after the sign-in that is being added.
+    let mut refreshed = fx.live_obj();
+    refreshed.insert("claudeAiOauth".into(), json!({"accessToken": "acc-P5", "refreshToken": "ref-P5", "expiresAt": 20}));
+    fx.set_live(&refreshed);
+    fx.profiles.know("acc-P5", "u-personal");
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Current));
+
+    let live = fx.live_obj();
+    assert_eq!(token(&live, "refreshToken").unwrap(), "ref-P5");
+    assert_eq!(live["mcpOAuth"], serde_json::from_str::<Value>(MCP).unwrap());
+    assert_eq!(token(&fx.slot("personal").login, "refreshToken").unwrap(), "ref-P5", "the newer live login is saved over the added one");
+}
+
+#[test]
+fn a_live_login_that_is_not_saved_is_never_overwritten_by_add() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    // Another person's login is live although the state says personal.
+    fx.set_live(&with_expiry(login("acc-X1", "ref-X1"), 1));
+    fx.profiles.know("acc-X1", "u-other");
+    let (live_before, json_before) = (fx.live_text(), fx.claude_json());
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    let update = update_personal(&fx);
+
+    assert!(
+        matches!(&update, Some(LiveUpdate::Failed { error, command }) if error.contains("does not belong") && command == "agent-switch switch claude-cli personal"),
+        "{update:?}"
+    );
+    assert_eq!(fx.live_text(), live_before);
+    assert_eq!(fx.claude_json(), json_before);
+}
+
+#[test]
+fn adding_the_live_item_itself_writes_nothing_to_claude_code() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    let src = LoginSource { service: LIVE_SERVICE.into(), config_json: Some(fx.claude_json_path()) };
+    fx.adapter().import_login(&fx.env(), &src, Some("personal"), None, false).unwrap();
+    let (live_before, json_before) = (fx.live_text(), fx.claude_json());
+
+    fx.live.fail_every_set.store(true, Ordering::SeqCst);
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Current));
+    assert_eq!(fx.live_text(), live_before);
+    assert_eq!(fx.claude_json(), json_before);
+}
+
+#[test]
+fn add_leaves_claude_code_alone_when_it_is_not_signed_in_as_that_account() {
+    let fx = Fx::new();
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    let live_before = fx.live_text();
+    // The surface is unmanaged and nothing is active.
+    assert_eq!(update_personal(&fx), None);
+
+    // Another account is active.
+    let mut config = fx.config();
+    config.bind(SurfaceKind::ClaudeCli, Binding::parse("team")).unwrap();
+    config.save(&fx.paths).unwrap();
+    State::update(&fx.paths, |s| s.record_switch(SurfaceKind::ClaudeCli, "team", 1)).unwrap();
+    assert_eq!(update_personal(&fx), None);
+    assert_eq!(fx.live_text(), live_before);
+}
+
+#[test]
+fn a_switch_away_does_not_save_an_older_live_login_over_a_newer_added_one() {
+    let fx = Fx::new();
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    fx.switch(&fx.adapter(), "team").unwrap();
+    assert_eq!(token(&fx.slot("personal").login, "refreshToken").unwrap(), "ref-P9");
+    fx.switch(&fx.adapter(), "personal").unwrap();
+    assert_eq!(token(&fx.live_obj(), "refreshToken").unwrap(), "ref-P9");
+}
+
+#[test]
+fn logins_without_a_comparable_expiry_are_never_newer() {
+    let (old, new) = (login("a", "r"), with_expiry(login("b", "s"), 2));
+    assert!(issued_after(&new, &old));
+    assert!(!issued_after(&old, &new) && !issued_after(&old, &old), "older and equal are not newer");
+    let mut bare = login("c", "t");
+    bare.insert("claudeAiOauth".into(), json!({"accessToken": "c", "refreshToken": "t"}));
+    assert!(!issued_after(&bare, &old) && !issued_after(&new, &bare));
+}
+
+#[test]
+fn an_added_login_that_does_not_fit_the_stdin_limit_leaves_claude_code_untouched() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    let mut big = with_expiry(login("acc-P9", "ref-P9"), 9);
+    big.insert("padding".into(), json!("x".repeat(4200)));
+    add_personal(&fx, &big);
+    let (live_before, json_before) = (fx.live_text(), fx.claude_json());
+
+    let update = update_personal(&fx);
+    assert!(matches!(&update, Some(LiveUpdate::Failed { error, .. }) if error.contains("too large") && error.contains("Nothing was changed")), "{update:?}");
+    assert_eq!(fx.live_text(), live_before);
+    assert_eq!(fx.claude_json(), json_before);
+    assert_eq!(token(&fx.slot("personal").login, "refreshToken").unwrap(), "ref-P9", "the added login is saved");
+}
+
+#[test]
+fn tokenless_mcp_stubs_are_dropped_when_add_updates_a_login_that_would_not_fit() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    let mut mcp = serde_json::Map::new();
+    for i in 0..40 {
+        mcp.insert(format!("plugin:x:srv{i}|{i:016x}"), json!({"serverName": "s", "serverUrl": "https://example.com/mcp", "accessToken": "", "discoveryState": {"pad": "y".repeat(80)}}));
+    }
+    mcp.insert("real|1".into(), json!({"serverName": "real", "accessToken": "mcp-tok", "refreshToken": "mcp-ref"}));
+    let mut live = fx.live_obj();
+    live.insert("mcpOAuth".into(), Value::Object(mcp));
+    fx.set_live(&live);
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Updated));
+
+    let after = fx.live_obj();
+    assert_eq!(access(&after), "acc-P9");
+    assert_eq!(after["mcpOAuth"], json!({"real|1": {"serverName": "real", "accessToken": "mcp-tok", "refreshToken": "mcp-ref"}}));
+}
+
+/// Claude Code holds an access token that the profile endpoint no longer accepts, so only `~/.claude.json`
+/// still says whose it is.
+fn rejected_live_login(fx: &Fx) {
+    let mut live = fx.live_obj();
+    live.insert("claudeAiOauth".into(), json!({"accessToken": "acc-P2", "refreshToken": "ref-P2", "expiresAt": 1, "subscriptionType": "max"}));
+    fx.set_live(&live);
+}
+
+#[test]
+fn an_added_login_replaces_an_expired_live_login_without_refreshing_it() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    rejected_live_login(&fx);
+    // A refresh would succeed, and would produce a copy that beats the added login.
+    fx.profiles.know("acc-new", "u-personal");
+    *fx.profiles.refresh_reply.lock().unwrap() = Some(Ok(()));
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Updated));
+
+    assert_eq!(fx.profiles.refresh_calls.load(Ordering::SeqCst), 0, "the live login is not refreshed");
+    let live = fx.live_obj();
+    assert_eq!(token(&live, "refreshToken").unwrap(), "ref-P9");
+    assert_eq!(live["mcpOAuth"], serde_json::from_str::<Value>(MCP).unwrap());
+    assert_eq!(token(&fx.slot("personal").login, "refreshToken").unwrap(), "ref-P9");
+}
+
+#[test]
+fn an_added_login_replaces_a_revoked_live_login_of_the_same_account() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    rejected_live_login(&fx);
+    *fx.profiles.refresh_reply.lock().unwrap() = Some(Err(RefreshError::Dead("invalid_grant".into())));
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    assert_eq!(update_personal(&fx), Some(LiveUpdate::Updated));
+
+    assert_eq!(fx.profiles.refresh_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(token(&fx.live_obj(), "refreshToken").unwrap(), "ref-P9");
+    let json: Value = serde_json::from_str(&fx.claude_json()).unwrap();
+    assert_eq!(json["oauthAccount"]["accountUuid"], "u-personal");
+}
+
+#[test]
+fn the_normal_switch_still_refuses_a_revoked_live_login() {
+    let fx = Fx::new();
+    rejected_live_login(&fx);
+    *fx.profiles.refresh_reply.lock().unwrap() = Some(Err(RefreshError::Dead("invalid_grant".into())));
+    let err = fx.switch(&fx.adapter(), "team").unwrap_err().to_string();
+    assert!(err.contains("refresh token was rejected"), "{err}");
+    assert_eq!(fx.profiles.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_live_login_of_an_unconfirmed_identity_is_not_replaced_by_the_added_login_path() {
+    let fx = Fx::new();
+    personal_is_active(&fx);
+    // Another account's login that the profile endpoint rejects, and `~/.claude.json` names a third account.
+    fx.set_live(&with_expiry(login("acc-X1", "ref-X1"), 1));
+    let json_text = fx.claude_json().replace("u-personal", "u-team");
+    std::fs::write(fx.claude_json_path(), &json_text).unwrap();
+    let live_before = fx.live_text();
+
+    add_personal(&fx, &with_expiry(login("acc-P9", "ref-P9"), 9));
+    // `update_live` does not even try: Claude Code is not signed in as `personal`.
+    assert_eq!(update_personal(&fx), None);
+    // The same activation forced past that check still refuses.
+    let err = switch::activate(&fx.env(), &fx.config(), &fx.adapter().for_added_login(), "personal").unwrap_err().to_string();
+    assert!(err.contains("could not be matched to a saved account"), "{err}");
+    assert_eq!(fx.live_text(), live_before);
+    assert_eq!(fx.claude_json(), json_text);
+    assert_eq!(fx.profiles.refresh_calls.load(Ordering::SeqCst), 0);
+}
