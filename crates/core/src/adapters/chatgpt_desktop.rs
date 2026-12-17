@@ -71,8 +71,8 @@ impl ChatgptDesktop {
         if let Some(p) = &live.primary {
             if find_account(config, &p.login).is_none() {
                 return Err(Error::Invalid(
-                    "~/.codex holds a login that agent-switch has not saved, and switching would overwrite it. \
-                     Save it first: `agent-switch add openai --from-file ~/.codex/auth.json`"
+                    "the ChatGPT app (~/.codex) is signed in to an account that agent-switch has not saved, and switching would overwrite it. \
+                     Save it first: `agent-switch add openai --from-file ~/.codex/auth.json --id <name>`"
                         .into(),
                 ));
             }
@@ -87,6 +87,21 @@ impl ChatgptDesktop {
             }
         }
         Ok(())
+    }
+
+    /// Whether `~/.codex` already holds `target`. Then the newest copy of every live login is saved back to
+    /// the vault (it reads `~/.codex` and writes only the vault) and nothing is written into `~/.codex`.
+    fn already_live(&self, env: &Env, config: &Config, target: &Account, held: &[String]) -> Result<bool> {
+        let homes = Homes::new(env.paths);
+        self.preflight(env, config, target)?;
+        let live = read_live(&homes)?;
+        if !live.primary.as_ref().is_some_and(|p| p.login.is_account(target)) {
+            return Ok(false);
+        }
+        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+        let copies: Vec<_> = live.primary.iter().chain(live.shallow.iter()).collect();
+        save_back(env, config, &held, &copies)?;
+        Ok(true)
     }
 
     /// Quit the app and wait for every user of `~/.codex` to exit. Returns whether the app was running.
@@ -175,6 +190,12 @@ impl Surface for ChatgptDesktop {
         let config = Config::load(env.paths)?;
         let target = openai_account(&config, &staged.account_id)?.clone();
         let homes = Homes::new(env.paths);
+
+        // The target is already the live login: nothing needs to be replaced, so the app has nothing to quit for.
+        if self.already_live(env, &config, &target, &staged.held)? {
+            self.quit_by_us.set(false);
+            return Ok(());
+        }
 
         let was_running = self.quit_phase(&homes)?;
         self.quit_by_us.set(was_running);
@@ -459,6 +480,37 @@ mod tests {
         switch::activate(&f.env(), &cfg, &a, "personal").unwrap();
         assert_eq!(std::fs::read_to_string(f.homes.primary.join("sessions/2026/a.jsonl")).unwrap(), "line\n");
         assert_eq!(std::fs::read_to_string(f.homes.primary.join("state_5.sqlite")).unwrap(), "db");
+    }
+
+    #[test]
+    fn activating_the_account_that_is_already_live_needs_no_quit_while_another_account_still_does() {
+        let (fx, cfg, team, _) = setup();
+        // The app refreshed the team login while it ran: ~/.codex is newer than the vault.
+        let rotated = auth_json("zee@work.com", "acct-team", "team", "rt-team-rotated", T1);
+        write_auth(&fx.homes.primary, &rotated).unwrap();
+        let config_before = std::fs::read_to_string(fx.homes.primary.join("config.toml")).unwrap();
+        let sys = Rc::new(FakeSystem::new(true));
+        sys.add(10, MAIN);
+        sys.add(11, APP_SERVER);
+        let a = adapter(&sys, false);
+
+        switch::activate(&fx.env(), &cfg, &a, "team").unwrap();
+        a.restart(&fx.env()).unwrap();
+        assert_eq!(State::load(&fx.paths).unwrap().active(SurfaceKind::ChatgptDesktop), Some("team"));
+        assert_eq!(*sys.quit_calls.borrow(), 0);
+        assert!(sys.opened.borrow().is_empty() && sys.terminated.borrow().is_empty());
+        assert_eq!(std::fs::read_to_string(fx.homes.primary.join("auth.json")).unwrap(), rotated, "the live file is left alone");
+        assert_eq!(std::fs::read_to_string(fx.homes.primary.join("config.toml")).unwrap(), config_before);
+        let saved = vault_copy(&fx.vault, cfg.account("team").unwrap()).unwrap();
+        assert_eq!(saved.text, crate::vault::normalize_blob(&rotated).unwrap(), "the refreshed login was saved back");
+        assert_ne!(saved.text, crate::vault::normalize_blob(&team).unwrap());
+
+        // A different account while the app runs is still refused with the in-use message.
+        let err = switch::activate(&fx.env(), &cfg, &a, "personal").unwrap_err().to_string();
+        assert!(err.starts_with(IN_USE) && err.contains("10") && err.contains("11"), "{err}");
+        assert_eq!(*sys.quit_calls.borrow(), 0);
+        assert_eq!(State::load(&fx.paths).unwrap().active(SurfaceKind::ChatgptDesktop), Some("team"));
+        assert_eq!(std::fs::read_to_string(fx.homes.primary.join("auth.json")).unwrap(), rotated);
     }
 
     #[test]

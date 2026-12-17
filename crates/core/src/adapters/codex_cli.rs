@@ -11,7 +11,7 @@
 //!   the process did not write the old login back).
 
 use crate::adapters::codex::{
-    check_pin, cli_separate, find_account, identity, openai_account, pin_file_store, read_copy, read_live, save_back,
+    check_pin, cli_separate, Copy, find_account, identity, openai_account, pin_file_store, read_copy, read_live, save_back,
     vault_copy, write_shallow_auth, Homes,
 };
 use crate::config::{Account, Config, SurfaceKind};
@@ -21,6 +21,24 @@ use crate::surface::{Env, Identity, Staged, Surface};
 use crate::vault::Slot;
 
 pub struct CodexCli;
+
+/// Why the shared `~/.codex` cannot serve the CLI: the ChatGPT app is signed in to another login (or to none).
+/// An unsaved login is named first, because the switch the user would try next overwrites it.
+fn app_holds_another_login(config: &Config, target: &Account, live: Option<&Copy>) -> String {
+    let switch = format!("`agent-switch switch chatgpt-desktop {} --restart`", target.id);
+    match live {
+        None => format!("~/.codex holds no login, so the ChatGPT app is not signed in to `{}` yet; run {switch} first", target.id),
+        Some(copy) => match find_account(config, &copy.login) {
+            Some(held) => format!("the ChatGPT app (~/.codex) is signed in to `{}`, not `{}`; run {switch} first", held.id, target.id),
+            None => format!(
+                "the ChatGPT app (~/.codex) is signed in to an account that agent-switch has not saved, not `{}`. \
+                 Save it first with `agent-switch add openai --from-file ~/.codex/auth.json --id <name>`, \
+                 then run {switch} (that replaces the login in ~/.codex)",
+                target.id
+            ),
+        },
+    }
+}
 
 impl CodexCli {
     /// Read-only checks, run by `stage` and again by `apply`.
@@ -56,11 +74,9 @@ impl CodexCli {
                 app.unwrap_or("nothing")
             )));
         }
-        if !live.primary.as_ref().is_some_and(|p| p.login.is_account(target)) {
-            return Err(Error::Invalid(format!(
-                "~/.codex does not hold `{}` yet; run `agent-switch switch chatgpt-desktop {} --restart` first",
-                target.id, target.id
-            )));
+        match &live.primary {
+            Some(p) if p.login.is_account(target) => {}
+            other => return Err(Error::Invalid(app_holds_another_login(config, target, other.as_ref()))),
         }
         if let Some(s) = &live.shallow {
             if find_account(config, &s.login).is_none() {
@@ -234,6 +250,36 @@ mod tests {
         // A one-off to another account while sharing is refused rather than clobbering the app's login.
         let err = switch::activate(&f.env(), &cfg, &CodexCli, "team").unwrap_err().to_string();
         assert!(err.contains("shares ~/.codex"), "{err}");
+    }
+
+    /// App and CLI both bound to `personal`, while `~/.codex` still holds something else.
+    fn shared_but_not_live() -> (Fixture, Config) {
+        let (fx, mut cfg, _team, _) = split();
+        cfg.bind(SurfaceKind::ChatgptDesktop, Binding::parse("personal")).unwrap();
+        cfg.bind(SurfaceKind::CodexCli, Binding::parse("personal")).unwrap();
+        cfg.save(&fx.paths).unwrap();
+        (fx, cfg)
+    }
+
+    #[test]
+    fn an_unsaved_login_in_the_app_home_is_named_and_saved_before_any_switch_is_suggested() {
+        let (fx, cfg) = shared_but_not_live();
+        let stranger = auth_json("who@else.com", "acct-x", "plus", "rt-x", T1);
+        write_auth(&fx.homes.primary, &stranger).unwrap();
+        let err = switch::activate(&fx.env(), &cfg, &CodexCli, "personal").unwrap_err().to_string();
+        assert!(err.contains("ChatGPT app") && err.contains("not saved"), "{err}");
+        let save = err.find("agent-switch add openai --from-file ~/.codex/auth.json --id <name>").expect(&err);
+        let then = err.find("switch chatgpt-desktop personal --restart").expect(&err);
+        assert!(save < then, "the save command comes before the switch: {err}");
+        assert_eq!(read_copy(&fx.homes.primary, "x").unwrap().unwrap().text, stranger);
+    }
+
+    #[test]
+    fn a_saved_other_login_in_the_app_home_is_named_by_its_account() {
+        let (fx, cfg) = shared_but_not_live();
+        let err = switch::activate(&fx.env(), &cfg, &CodexCli, "personal").unwrap_err().to_string();
+        assert!(err.contains("signed in to `team`, not `personal`"), "{err}");
+        assert!(err.contains("switch chatgpt-desktop personal --restart") && !err.contains("--from-file"), "{err}");
     }
 
     #[test]
