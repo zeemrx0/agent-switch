@@ -28,10 +28,11 @@ pub fn shallow_dir(paths: &Paths) -> PathBuf {
 }
 
 /// Entries that belong to one home and are never linked into the shallow home, moved or merged: the login
-/// and its lock, lock files, the app's socket folders (`ipc/`, `app-server-control*`), MCP OAuth state, and
-/// SQLite sidecar files that come and go while a database is open.
+/// and its lock, lock files, the app's socket folders (`ipc/`, `app-server-control*`), the app-server daemon's
+/// pid and lock folder (`app-server-daemon/`), slash command counts, MCP OAuth state, and SQLite sidecar files
+/// that come and go while a database is open.
 pub fn is_per_home(name: &str) -> bool {
-    matches!(name, "auth.json" | "auth.lock" | "ipc")
+    matches!(name, "auth.json" | "auth.lock" | "ipc" | "app-server-daemon" | "slash_command_usage.json")
         || name.starts_with("app-server-control")
         || name.starts_with("mcp-oauth-")
         || name.ends_with(".lock")
@@ -306,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_per_home_list_is_exact() {
-        for n in ["auth.json", "auth.lock", "daemon.lock", "ipc", "app-server-control", "app-server-control.sock", "mcp-oauth-locks", "x.sqlite-wal", "x.sqlite-shm", "x-journal"] {
+        for n in ["auth.json", "auth.lock", "daemon.lock", "ipc", "app-server-control", "app-server-control.sock", "app-server-daemon", "slash_command_usage.json", "mcp-oauth-locks", "x.sqlite-wal", "x.sqlite-shm", "x-journal"] {
             assert!(is_per_home(n), "{n}");
         }
         for n in ["sessions", "history.jsonl", "state_5.sqlite", "config.toml", ".tmp", "thread-writer-locks", "journal"] {
