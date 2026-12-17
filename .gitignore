@@ -2,3 +2,4 @@ target/
 references/
 plans/
 docs/
+.DS_Store
