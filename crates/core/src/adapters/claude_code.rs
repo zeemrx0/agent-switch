@@ -915,6 +915,7 @@ impl ClaudeCode {
         let slot = ClaudeSlot::new(login, oauth_account).to_slot(now_secs())?;
         let _lock = AccountLock::acquire(env.paths, &id, crate::switch::LOCK_TIMEOUT)?;
         env.vault.put(&id, STORE, &slot)?;
+        State::update(env.paths, |s| s.clear_dead(&id))?;
         if created {
             Config::update(env.paths, |config| {
                 config.add_account(Account {

@@ -4,6 +4,7 @@
 pub mod adapters;
 pub mod apfs_clone;
 pub mod claude_statusline;
+pub mod codex_log;
 pub mod codex_sessions;
 pub mod codex_shim;
 pub mod config;

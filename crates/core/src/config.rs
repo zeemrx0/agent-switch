@@ -162,6 +162,18 @@ pub struct Account {
     pub uuid: Option<String>,
 }
 
+impl Account {
+    /// The command that signs this account in again and saves the new login.
+    pub fn sign_in_command(&self) -> String {
+        let surface = match self.provider {
+            Provider::Claude => "claude-cli",
+            Provider::Openai => "openai",
+            Provider::Antigravity => "antigravity-cli",
+        };
+        format!("agent-switch add {surface} --id {}", self.id)
+    }
+}
+
 /// Account ids become Keychain account names and lock file names, so keep them boring.
 pub fn validate_account_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()

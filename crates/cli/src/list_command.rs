@@ -86,15 +86,20 @@ fn window_text(label: &str, snap: Option<&WindowSnap>, now: u64) -> String {
     }
 }
 
-fn state_text(rec: Option<&UsageRecord>, now: u64) -> String {
+fn state_text(account: &Account, rec: Option<&UsageRecord>, now: u64) -> String {
     let Some(r) = rec else { return "no reading yet".into() };
     let age = age_s(r, now).map(|a| if a < 60 { "just now".to_string() } else { format!("{} ago", human_secs(a)) });
     let why = r.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default();
+    // A dead refresh token is not an expiry that a switch will fix: only a new sign-in does.
+    let state = match r.state {
+        UsageState::Dead => format!("signed out{why}. Sign in again with `{}`", account.sign_in_command()),
+        s => format!("{s}{why}"),
+    };
     match (r.state, age) {
         (UsageState::Ok, Some(a)) => format!("ok, read {a}"),
         (UsageState::Ok, None) => "ok".into(),
-        (s, Some(a)) => format!("{s}{why} (last numbers read {a})"),
-        (s, None) => format!("{s}{why}"),
+        (_, Some(a)) => format!("{state} (last numbers read {a})"),
+        (_, None) => state,
     }
 }
 
@@ -107,7 +112,7 @@ fn print_row(a: &Account, rec: Option<&UsageRecord>, config: &Config, state: &St
     let w = rec.map(|r| r.windows).unwrap_or_default();
     println!("{}", window_text("5-hour", w.five_hour.as_ref(), now));
     println!("{}", window_text("weekly", w.weekly.as_ref(), now));
-    println!("  state   {}", state_text(rec, now));
+    println!("  state   {}", state_text(a, rec, now));
     println!();
 }
 
@@ -142,4 +147,39 @@ fn json_row(a: &Account, rec: Option<&UsageRecord>, config: &Config, state: &Sta
         "fetched_at": rec.and_then(|r| r.fetched_at),
         "age_s": rec.and_then(|r| age_s(r, now)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_switch_core::config::Provider;
+
+    fn account(provider: Provider) -> Account {
+        Account { id: "zee-team".into(), provider, label: "Team".into(), email: None, uuid: None }
+    }
+
+    fn record(state: UsageState, detail: &str) -> UsageRecord {
+        UsageRecord { state, detail: Some(detail.into()), ..UsageRecord::default() }
+    }
+
+    #[test]
+    fn a_dead_login_says_signed_out_and_names_the_add_command() {
+        let dead = record(UsageState::Dead, "the refresh token was rejected (refresh_token_invalidated); sign in to this account again");
+        let text = state_text(&account(Provider::Openai), Some(&dead), 100);
+        assert!(text.starts_with("signed out: the refresh token was rejected (refresh_token_invalidated)"), "{text}");
+        assert!(text.contains("`agent-switch add openai --id zee-team`") && !text.contains("refreshed just before"), "{text}");
+        assert!(state_text(&account(Provider::Claude), Some(&dead), 100).contains("`agent-switch add claude-cli --id zee-team`"));
+        assert!(state_text(&account(Provider::Antigravity), Some(&dead), 100).contains("`agent-switch add antigravity-cli --id zee-team`"));
+    }
+
+    #[test]
+    fn an_expired_login_keeps_its_own_text_and_the_last_numbers_keep_their_age() {
+        let expired = record(UsageState::Expired, "the access token expired; it is refreshed just before a switch");
+        let text = state_text(&account(Provider::Openai), Some(&expired), 100);
+        assert_eq!(text, "expired: the access token expired; it is refreshed just before a switch");
+        let mut dead = record(UsageState::Dead, "rejected");
+        dead.fetched_at = Some(40);
+        assert!(state_text(&account(Provider::Openai), Some(&dead), 100).ends_with("(last numbers read 1m ago)"));
+        assert_eq!(state_text(&account(Provider::Openai), None, 100), "no reading yet");
+    }
 }

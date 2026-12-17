@@ -30,7 +30,7 @@ use crate::keychain::Keychain;
 use crate::locks::AccountLock;
 use crate::providers::antigravity::{decode_item, encode_item, Login};
 use crate::security_cli::{SecurityCli, TIMEOUT};
-use crate::state::now_secs;
+use crate::state::{now_secs, State};
 use crate::surface::{Env, Identity, Staged, Surface};
 use crate::vault::Slot;
 
@@ -162,6 +162,7 @@ impl AntigravityCli {
         let _lock = AccountLock::acquire(env.paths, id, crate::switch::LOCK_TIMEOUT)?;
         if vault_written {
             env.vault.put(id, PROVIDER.store(), &Slot { blob, fingerprint: login.fingerprint, refreshed_at: now_secs() })?;
+            State::update(env.paths, |s| s.clear_dead(id))?;
         }
         if created {
             Config::update(env.paths, |config| {

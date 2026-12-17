@@ -187,23 +187,34 @@ fn oauth_error_code(body: &str) -> Option<String> {
     ok.then(|| code.to_string())
 }
 
+/// Whether an OAuth error body says in words that the login was revoked, for an answer that names no grant
+/// error code.
+fn says_revoked(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    let text = |x: Option<&Value>| x.and_then(Value::as_str).is_some_and(|m| m.to_ascii_lowercase().contains("revoked"));
+    let error = v.get("error");
+    text(error) || text(error.and_then(|e| e.get("message"))) || text(v.get("error_description")) || text(v.get("message"))
+}
+
 /// Sort a non-200 answer of the token endpoint into the three classes (caam `errors.go:165-178`): a 401 is a
 /// refusal whatever the body says (the Codex CLI treats it as permanent too); a 403 counts only with an OAuth
 /// error code, because an edge proxy can answer 403 with a challenge page; a 400 counts only when the provider
-/// names a grant error. `invalid_client` is ours to fix and never quarantines an account.
+/// names a grant error or says the login was revoked. `invalid_client` is ours to fix and never quarantines an
+/// account.
 pub fn classify_refresh(status: u16, body: &str) -> RefreshError {
     let code = oauth_error_code(body);
     if code.as_deref() == Some("invalid_client") {
         return RefreshError::Systemic("the token endpoint rejected agent-switch's client (invalid_client)".into());
     }
+    let revoked = status == 400 && says_revoked(body);
     let rejected = match status {
         401 => true,
         403 => code.is_some(),
-        400 => code.as_deref().is_some_and(|c| c == "invalid_grant" || c.starts_with("refresh_token_")),
+        400 => revoked || code.as_deref().is_some_and(|c| c == "invalid_grant" || c.starts_with("refresh_token_")),
         _ => false,
     };
     if rejected {
-        let why = code.map(|c| format!(" ({c})")).unwrap_or_default();
+        let why = code.or(revoked.then(|| "revoked".to_string())).map(|c| format!(" ({c})")).unwrap_or_default();
         return RefreshError::Dead(format!("the refresh token was rejected{why}; sign in to this account again"));
     }
     RefreshError::Transient { detail: format!("the token endpoint answered HTTP {status}"), may_have_consumed: status >= 500 }
@@ -486,6 +497,25 @@ pub mod tests {
         assert!(matches!(classify_refresh(400, r#"{"error":"invalid_request"}"#), Transient { .. }));
         assert!(matches!(classify_refresh(429, "{}"), Transient { may_have_consumed: false, .. }));
         assert!(matches!(classify_refresh(503, "{}"), Transient { may_have_consumed: true, .. }));
+    }
+
+    #[test]
+    fn a_revoked_refresh_token_is_dead_whichever_way_the_provider_says_it() {
+        use RefreshError::*;
+        let Dead(why) = classify_refresh(401, r#"{"error":{"message":"Your refresh token has been revoked.","type":"invalid_request_error","code":"refresh_token_invalidated"}}"#) else {
+            panic!("a revoked token is dead")
+        };
+        assert!(why.contains("refresh_token_invalidated") && why.contains("sign in"), "{why}");
+        assert!(matches!(classify_refresh(400, r#"{"error":{"code":"refresh_token_invalidated"}}"#), Dead(_)));
+        let Dead(why) = classify_refresh(400, r#"{"error":"invalid_request","error_description":"The refresh token was revoked"}"#) else {
+            panic!("a 400 that says revoked is dead")
+        };
+        assert!(why.contains("(invalid_request)"), "{why}");
+        let Dead(why) = classify_refresh(400, r#"{"message":"The refresh token was revoked"}"#) else { panic!("a 400 that says revoked is dead") };
+        assert!(why.contains("(revoked)"), "{why}");
+        assert!(matches!(classify_refresh(400, r#"{"error":{"message":"Token revoked"}}"#), Dead(_)));
+        assert!(matches!(classify_refresh(400, "<html>revoked</html>"), Transient { .. }), "a page that is not an OAuth answer proves nothing");
+        assert!(matches!(classify_refresh(500, r#"{"error":"revoked"}"#), Transient { .. }), "a server error never kills a login");
     }
 
     #[test]

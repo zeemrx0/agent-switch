@@ -327,6 +327,16 @@ impl State {
     }
 
     /// Drop every reference to a removed account.
+    /// Drop the reading of an account that was found dead. A new login or a refresh replaced what was dead, so the
+    /// next reading starts clean. Returns whether a dead record was dropped.
+    pub fn clear_dead(&mut self, account_id: &str) -> bool {
+        let dead = self.usage.get(account_id).is_some_and(|r| r.state == UsageState::Dead);
+        if dead {
+            self.usage.remove(account_id);
+        }
+        dead
+    }
+
     pub fn forget_account(&mut self, account_id: &str) {
         self.journal.retain(|r| r.new_account_id != account_id && r.previous_account_id.as_deref() != Some(account_id));
         for s in self.surfaces.values_mut() {

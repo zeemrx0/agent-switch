@@ -89,19 +89,19 @@ impl ChatgptDesktop {
         Ok(())
     }
 
-    /// Whether `~/.codex` already holds `target`. Then the newest copy of every live login is saved back to
-    /// the vault (it reads `~/.codex` and writes only the vault) and nothing is written into `~/.codex`.
+    /// Whether `~/.codex` already holds the newest login of `target`. Then the newest copy of every live login
+    /// is saved back to the vault (it reads `~/.codex` and writes only the vault) and nothing is written into
+    /// `~/.codex`. A saved login that is newer than the live one of the same account (a new sign-in that `add`
+    /// saved) is not "already live": it still has to be written.
     fn already_live(&self, env: &Env, config: &Config, target: &Account, held: &[String]) -> Result<bool> {
         let homes = Homes::new(env.paths);
         self.preflight(env, config, target)?;
         let live = read_live(&homes)?;
-        if !live.primary.as_ref().is_some_and(|p| p.login.is_account(target)) {
-            return Ok(false);
-        }
+        let Some(primary) = live.primary.as_ref().filter(|p| p.login.is_account(target)) else { return Ok(false) };
         let held: Vec<&str> = held.iter().map(String::as_str).collect();
         let copies: Vec<_> = live.primary.iter().chain(live.shallow.iter()).collect();
         save_back(env, config, &held, &copies)?;
-        Ok(true)
+        Ok(vault_copy(env.vault, target)?.last_refresh() <= primary.last_refresh())
     }
 
     /// Quit the app and wait for every user of `~/.codex` to exit. Returns whether the app was running.

@@ -3,9 +3,11 @@
 
 
 use crate::claude_statusline::{self, Inspection};
-use crate::config::{mask_email, Config, SurfaceKind};
+use crate::codex_log::Dead;
+use crate::config::{mask_email, Account, Config, SurfaceKind};
 use crate::paths::Paths;
-use crate::state::State;
+use crate::state::{now_secs, State, UsageState};
+use crate::surface::Env;
 use crate::vault::Vault;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,9 @@ pub fn run(input: &DoctorInput) -> Vec<Check> {
         }
     };
 
+    // Codex's own log shows a login that Codex found dead; record it before the state is read.
+    let probed = config.as_ref().map(|c| crate::codex_log::record(&Env { paths: input.paths, vault: input.vault }, c, now_secs())).unwrap_or_default();
+
     let state = match State::load(input.paths) {
         Ok(s) => {
             out.push(check(Level::Ok, "state", format!("{} journal entries", s.journal.len())));
@@ -64,7 +69,10 @@ pub fn run(input: &DoctorInput) -> Vec<Check> {
         for a in &config.accounts {
             let who = a.email.as_deref().map(mask_email).unwrap_or_else(|| a.label.clone());
             let level_detail = match input.vault.get(&a.id, a.provider.store()) {
-                Ok(Some(slot)) => (Level::Ok, format!("{} ({who}) readable, fingerprint {}", a.id, slot.fingerprint)),
+                Ok(Some(slot)) => match dead_note(state.as_ref(), a, &slot.fingerprint, &probed) {
+                    Some(note) => (Level::Warn, format!("{} ({who}) readable, fingerprint {}, but signed out: {note}", a.id, slot.fingerprint)),
+                    None => (Level::Ok, format!("{} ({who}) readable, fingerprint {}", a.id, slot.fingerprint)),
+                },
                 Ok(None) => (Level::Warn, format!("{} ({who}) has no saved login; run `agent-switch add`", a.id)),
                 Err(e) => (Level::Fail, format!("{} ({who}) not readable without UI: {e}", a.id)),
             };
@@ -84,6 +92,16 @@ pub fn run(input: &DoctorInput) -> Vec<Check> {
     out.push(check(Level::Skip, "codex storage", "not implemented yet (phase 3): auth.json format, cli_auth_credentials_store, shallow-home drift"));
     out.push(check(Level::Skip, "app versions", "not implemented yet (phases 3-4)"));
     out
+}
+
+/// Why the saved login of `account` is signed out and how to fix it, when a refresh found its refresh token
+/// dead. The record belongs to one login: a new sign-in (another fingerprint) is no longer dead.
+fn dead_note(state: Option<&State>, account: &Account, fingerprint: &str, probed: &[Dead]) -> Option<String> {
+    // The log probe names the login that a Codex home holds, which can be newer than the saved copy.
+    let is_this_login = |fp: &str| fp == fingerprint || probed.iter().any(|d| d.account == account.id && d.fingerprint == fp);
+    let rec = state?.usage.get(&account.id).filter(|r| r.state == UsageState::Dead && r.dead_fp.as_deref().is_none_or(is_this_login))?;
+    let why = rec.detail.as_deref().unwrap_or("the refresh token was rejected");
+    Some(format!("{why}. Sign in again with `{}`", account.sign_in_command()))
 }
 
 fn keychain_checks() -> Vec<Check> {
@@ -200,6 +218,35 @@ mod tests {
         vault.put("a", "claude-oauth", &Slot { blob: "{}".into(), fingerprint: "ff".into(), refreshed_at: 1 }).unwrap();
         let checks = run(&DoctorInput { paths: &paths, vault: &vault });
         assert_eq!(checks.iter().find(|c| c.name == "vault").unwrap().level, Level::Ok);
+    }
+
+    #[test]
+    fn a_dead_login_is_a_warning_with_the_add_command_until_a_new_login_replaces_it() {
+        let (_d, paths, vault) = setup();
+        let mut c = Config::default();
+        c.add_account(Account { id: "zee-team".into(), provider: Provider::Openai, label: "Team".into(), email: Some("zee@x.com".into()), uuid: None }).unwrap();
+        c.save(&paths).unwrap();
+        vault.put("zee-team", "openai-auth", &Slot { blob: "{}".into(), fingerprint: "old".into(), refreshed_at: 1 }).unwrap();
+        State::update(&paths, |s| {
+            s.usage.insert(
+                "zee-team".into(),
+                crate::state::UsageRecord { state: UsageState::Dead, dead_fp: Some("old".into()), detail: Some("the refresh token was rejected (refresh_token_invalidated)".into()), ..Default::default() },
+            );
+        })
+        .unwrap();
+        let vault_line = |paths: &Paths| run(&DoctorInput { paths, vault: &vault }).into_iter().find(|c| c.name == "vault").unwrap();
+        let check = vault_line(&paths);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("signed out") && check.detail.contains("refresh_token_invalidated"), "{}", check.detail);
+        assert!(check.detail.contains("`agent-switch add openai --id zee-team`"), "{}", check.detail);
+        assert!(!check.detail.contains("zee@"), "{}", check.detail);
+
+        // A new sign-in has another fingerprint: the dead record no longer applies to it.
+        vault.put("zee-team", "openai-auth", &Slot { blob: "{}".into(), fingerprint: "new".into(), refreshed_at: 2 }).unwrap();
+        assert_eq!(vault_line(&paths).level, Level::Ok);
+        // And clearing the record (what `add` and a refresh do) leaves nothing to report.
+        assert!(State::update(&paths, |s| s.clear_dead("zee-team")).unwrap());
+        assert!(!State::update(&paths, |s| s.clear_dead("zee-team")).unwrap());
     }
 
     #[test]

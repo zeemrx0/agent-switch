@@ -102,7 +102,7 @@ pub struct Ctx<'a> {
 }
 
 /// Quarantine `id` in the usage record so that no policy picks it and no refresh is retried for this login.
-fn mark_dead(state: &mut State, id: &str, fp: &str, detail: &str, now: u64) {
+pub(crate) fn mark_dead(state: &mut State, id: &str, fp: &str, detail: &str, now: u64) {
     let rec = state.usage.entry(id.to_string()).or_default();
     rec.state = UsageState::Dead;
     rec.dead_fp = Some(fp.to_string());
@@ -154,6 +154,7 @@ pub fn freshen(ctx: &Ctx, account: &Account, now: u64, within_s: u64) -> Result<
                 Ok(()) => {
                     State::update(paths, |s| {
                         s.refresh_inflight.remove(id);
+                        s.clear_dead(id);
                     })?;
                     Ok(Freshened::Refreshed)
                 }
@@ -292,6 +293,17 @@ mod tests {
         assert!(matches!(run(&f, "a", T0 + 5), Err(FreshenError::Dead(_))));
         assert_eq!(f.api.count("refresh:"), 1, "the second call is refused locally");
         assert!(State::load(&f.paths).unwrap().refresh_inflight.is_empty());
+    }
+
+    #[test]
+    fn a_successful_refresh_clears_a_dead_record_left_by_an_older_login() {
+        let f = Fixture::new(&[("a", Provider::Claude, 10)]);
+        State::update(&f.paths, |s| {
+            s.usage.insert("a".into(), crate::state::UsageRecord { state: UsageState::Dead, dead_fp: Some("an-older-login".into()), ..Default::default() });
+        })
+        .unwrap();
+        assert_eq!(run(&f, "a", T0).unwrap(), Freshened::Refreshed);
+        assert!(!State::load(&f.paths).unwrap().usage.contains_key("a"));
     }
 
     #[test]

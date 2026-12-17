@@ -4,14 +4,15 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use agent_switch_core::adapters::chatgpt_desktop::ChatgptDesktop;
-use agent_switch_core::adapters::codex::{self, Copy};
+use agent_switch_core::adapters::codex::{self, Copy, LiveUpdate};
 use agent_switch_core::codex_shim::{self, Change, Removal, Status};
-use agent_switch_core::config::{mask_email, Config};
+use agent_switch_core::config::{mask_email, Config, SurfaceKind};
 use agent_switch_core::macos_apps::SystemApps;
 use agent_switch_core::paths::Paths;
 use agent_switch_core::{Error, Result};
 
 use crate::commands::{AddOptions, App};
+use crate::registry::surface_for;
 
 /// `agent-switch add openai [--from-file <auth.json>...]`.
 pub fn add(opts: &AddOptions) -> Result<i32> {
@@ -52,7 +53,25 @@ pub fn add(opts: &AddOptions) -> Result<i32> {
     if !opts.dry_run && done.created {
         println!("bind it with `agent-switch bind chatgpt-desktop {0}` or `agent-switch bind codex-cli {0}`", done.id);
     }
+    if !opts.dry_run && !done.created {
+        // The login is saved. A surface that could not take it yet is reported, not an error.
+        let env = app.env();
+        for (kind, update) in codex::update_live_surfaces(&env, &done.id, &|k| surface_for(k))? {
+            println!("{}", live_update_line(kind, &done.id, &update));
+        }
+    }
     Ok(0)
+}
+
+fn live_update_line(kind: SurfaceKind, id: &str, update: &LiveUpdate) -> String {
+    match update {
+        LiveUpdate::Updated => format!("{kind}: now uses the saved login of `{id}`"),
+        LiveUpdate::Current => format!("{kind}: already uses the newest login of `{id}`"),
+        LiveUpdate::NeedsRestart { command } => format!(
+            "{kind}: still holds the old login because the ChatGPT app or a Codex process is using ~/.codex; agent-switch did not quit it. Run `{command}` to finish"
+        ),
+        LiveUpdate::Failed { error, command } => format!("{kind}: the saved login was not put on the surface ({error}). Run `{command}` to retry"),
+    }
 }
 
 fn read_source(path: &Path) -> Result<Copy> {

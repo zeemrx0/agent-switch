@@ -297,6 +297,15 @@ fn take_reading(ctx: &Ctx, account: &Account, slot: Slot, live: bool, prev: Opti
     if let Some(p) = prev.filter(|p| p.state == UsageState::Dead && p.dead_fp.as_deref() == Some(slot.fingerprint.as_str())) {
         return without_new_reading(Some(p), UsageState::Dead, p.detail.clone().unwrap_or_else(|| "the login is dead".into()), now);
     }
+    // Codex logs a refused refresh of the login it holds; agent-switch cannot learn that from the token endpoint,
+    // because it never refreshes a login that a surface is using.
+    if live && account.provider == Provider::Openai {
+        if let Some(dead) = crate::codex_log::dead_logins(ctx.env, ctx.config, now).into_iter().find(|d| d.account == account.id && d.fingerprint == slot.fingerprint) {
+            let mut r = without_new_reading(prev, UsageState::Dead, dead.detail, now);
+            r.dead_fp = Some(dead.fingerprint);
+            return r;
+        }
+    }
     let mut cred = match ctx.api.credential(account, &slot.blob) {
         Ok(c) => c,
         Err(e) => return without_new_reading(prev, UsageState::Unreadable, format!("saved login unreadable: {e}"), now),

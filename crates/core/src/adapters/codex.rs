@@ -17,7 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::config::{Account, Config, Provider};
+use crate::config::{Account, Config, Provider, SurfaceKind};
 use crate::doctor::{Check, Level};
 use crate::error::{Error, Result};
 use crate::fsutil::{ensure_private_dir, safe_write, WriteOpts};
@@ -26,8 +26,8 @@ use crate::macos_apps::{bundle_pids, join_pids, ProcInfo, System, CHATGPT};
 use crate::paths::Paths;
 use crate::providers::openai::Login;
 use crate::shallow_home::{self, primary_dir, shallow_dir, Drift, RepairReport};
-use crate::state::now_secs;
-use crate::surface::{Env, Identity};
+use crate::state::{now_secs, State};
+use crate::surface::{Env, Identity, Surface};
 use crate::vault::{normalize_blob, Slot, Vault};
 
 pub const STORE: &str = "openai-auth";
@@ -77,7 +77,7 @@ impl Copy {
         Ok(Slot { blob: normalize_blob(&self.text)?, fingerprint: self.login.fingerprint.clone(), refreshed_at })
     }
 
-    fn last_refresh(&self) -> i64 {
+    pub(crate) fn last_refresh(&self) -> i64 {
         self.login.last_refresh_us.unwrap_or(i64::MIN)
     }
 }
@@ -488,6 +488,7 @@ pub fn import(env: &Env, sources: Vec<Copy>, id: Option<&str>, label: Option<&st
     if !dry_run {
         if vault_written {
             env.vault.put(&id, STORE, &chosen.slot()?)?;
+            State::update(env.paths, |s| s.clear_dead(&id))?;
         }
         if existing.is_none() {
             let plan = chosen.login.plan.clone().unwrap_or_else(|| "ChatGPT".into());
@@ -503,6 +504,57 @@ pub fn import(env: &Env, sources: Vec<Copy>, id: Option<&str>, label: Option<&st
         }
     }
     Ok(Imported { id, created: existing.is_none(), vault_written, chosen: describe(&chosen), considered, login: chosen.login })
+}
+
+/// What `add` did for one surface that already used the account.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveUpdate {
+    /// The surface now holds the saved login.
+    Updated,
+    /// The surface already held the newest login.
+    Current,
+    /// The app or a Codex process is using `~/.codex`, and agent-switch never quits them without consent. The
+    /// command finishes the update.
+    NeedsRestart { command: String },
+    /// The surface refused or failed. The saved login is safe; the command retries.
+    Failed { error: String, command: String },
+}
+
+/// Put the saved login of OpenAI account `id` on the surfaces that are active on it, as a switch to the same
+/// account does: the Codex CLI in its own home, and `~/.codex` (the ChatGPT app, and a Codex CLI that shares
+/// it). The refusals of a switch apply: a live login that is not saved is never overwritten, a live copy
+/// that is newer than the saved one is kept, and a running app is never quit. Run after `import`, so that a
+/// new sign-in does not stay in the vault while a surface keeps the old, possibly revoked, login.
+pub fn update_live_surfaces(env: &Env, id: &str, surfaces: &dyn Fn(SurfaceKind) -> Box<dyn Surface>) -> Result<Vec<(SurfaceKind, LiveUpdate)>> {
+    let config = Config::load(env.paths)?;
+    let account = openai_account(&config, id)?.clone();
+    let state = State::load(env.paths)?;
+    let managed_and_active = |kind: SurfaceKind| config.surfaces.get(kind).account_id().is_some() && state.active(kind) == Some(id);
+    let separate = cli_separate(env.paths, &config);
+    let app_home = managed_and_active(SurfaceKind::ChatgptDesktop) || (managed_and_active(SurfaceKind::CodexCli) && !separate);
+    let mut kinds = Vec::new();
+    if app_home {
+        kinds.push(SurfaceKind::ChatgptDesktop);
+    }
+    if managed_and_active(SurfaceKind::CodexCli) && separate {
+        kinds.push(SurfaceKind::CodexCli);
+    }
+
+    let mut out = Vec::new();
+    for kind in kinds {
+        let surface = surfaces(kind);
+        let held = |surface: &dyn Surface| surface.capture(env, &account).ok().flatten().map(|s| s.fingerprint);
+        let before = held(surface.as_ref());
+        let command = format!("agent-switch switch {kind} {id}");
+        let update = match crate::switch::activate(env, &config, surface.as_ref(), id) {
+            Ok(()) if held(surface.as_ref()) == before => LiveUpdate::Current,
+            Ok(()) => LiveUpdate::Updated,
+            Err(Error::Invalid(m)) if m.starts_with(crate::adapters::chatgpt_desktop::IN_USE) => LiveUpdate::NeedsRestart { command: format!("{command} --restart") },
+            Err(e) => LiveUpdate::Failed { error: e.to_string(), command },
+        };
+        out.push((kind, update));
+    }
+    Ok(out)
 }
 
 /// The Codex binary used for `codex login`: `AGENT_SWITCH_CODEX_BIN`, else `codex` on `PATH`, else the one
@@ -857,6 +909,139 @@ pub mod tests {
         other_home.add(9, "/x/codex");
         other_home.env.borrow_mut().insert((9, "CODEX_HOME".into()), "/tmp/elsewhere".into());
         assert!(repair(&other_home, &f.paths, false).is_ok(), "a Codex on a different home does not block repair");
+    }
+
+    const T2: &str = "2026-11-25T03:04:59.000000Z";
+
+    fn new_login(f: &Fixture, id: &str, email: &str, acct: &str, rt: &str, at: &str) -> Imported {
+        import(&f.env(), vec![Copy::parse("new sign-in", auth_json(email, acct, "team", rt, at)).unwrap()], Some(id), None, false).unwrap()
+    }
+
+    fn surfaces(sys: &std::rc::Rc<FakeSystem>) -> impl Fn(SurfaceKind) -> Box<dyn Surface> + '_ {
+        move |kind| match kind {
+            SurfaceKind::ChatgptDesktop => Box::new(crate::adapters::chatgpt_desktop::ChatgptDesktop::with_system(Box::new(sys.clone()))),
+            SurfaceKind::CodexCli => Box::new(crate::adapters::codex_cli::CodexCli),
+            other => panic!("no surface for {other}"),
+        }
+    }
+
+    /// The app is bound and live on `team` in `~/.codex`; the CLI is bound and live on `personal` in its own home.
+    fn app_on_team_cli_on_personal(f: &Fixture) {
+        use crate::config::Binding;
+        let sys = std::rc::Rc::new(FakeSystem::new(true));
+        let team = f.account("team", "zee@work.com", "acct-team", "rt-team", T0);
+        f.account("personal", "me@home.com", "acct-me", "rt-me", T0);
+        write_auth(&f.homes.primary, &team).unwrap();
+        let mut cfg = Config::load(&f.paths).unwrap();
+        cfg.bind(SurfaceKind::ChatgptDesktop, Binding::parse("team")).unwrap();
+        cfg.bind(SurfaceKind::CodexCli, Binding::parse("personal")).unwrap();
+        cfg.save(&f.paths).unwrap();
+        for (kind, id) in [(SurfaceKind::ChatgptDesktop, "team"), (SurfaceKind::CodexCli, "personal")] {
+            crate::switch::activate(&f.env(), &cfg, surfaces(&sys)(kind).as_ref(), id).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_sign_in_replaces_the_login_in_the_codex_clis_own_home_and_never_a_newer_one() {
+        let f = Fixture::new();
+        app_on_team_cli_on_personal(&f);
+        let sys = std::rc::Rc::new(FakeSystem::new(true));
+        let shallow_text = || read_copy(&f.homes.shallow, "x").unwrap().unwrap().text;
+        let old_home = shallow_text();
+
+        let r = new_login(&f, "personal", "me@home.com", "acct-me", "rt-me-new", T1);
+        assert!(r.vault_written && !r.created);
+        assert_eq!(shallow_text(), old_home, "the vault alone does not reach the home");
+
+        let done = update_live_surfaces(&f.env(), "personal", &surfaces(&sys)).unwrap();
+        assert_eq!(done, vec![(SurfaceKind::CodexCli, LiveUpdate::Updated)]);
+        let home = read_copy(&f.homes.shallow, "x").unwrap().unwrap();
+        assert_eq!(home.login.fingerprint, crate::vault::lineage_fingerprint("rt-me-new"));
+        assert_eq!(read_copy(&f.homes.primary, "x").unwrap().unwrap().login.account_id, "acct-team", "the app's login is not touched");
+
+        assert_eq!(update_live_surfaces(&f.env(), "personal", &surfaces(&sys)).unwrap(), vec![(SurfaceKind::CodexCli, LiveUpdate::Current)]);
+
+        // Codex refreshed the login after the sign-in: that newer copy is kept and saved, not overwritten.
+        write_shallow_auth(&f.homes.shallow, &auth_json("me@home.com", "acct-me", "team", "rt-me-rotated", T2)).unwrap();
+        assert_eq!(update_live_surfaces(&f.env(), "personal", &surfaces(&sys)).unwrap(), vec![(SurfaceKind::CodexCli, LiveUpdate::Current)]);
+        assert_eq!(read_copy(&f.homes.shallow, "x").unwrap().unwrap().login.fingerprint, crate::vault::lineage_fingerprint("rt-me-rotated"));
+        assert_eq!(f.vault.get("personal", STORE).unwrap().unwrap().fingerprint, crate::vault::lineage_fingerprint("rt-me-rotated"));
+    }
+
+    #[test]
+    fn a_new_sign_in_never_quits_the_app_and_names_the_switch_command_while_it_runs() {
+        let f = Fixture::new();
+        app_on_team_cli_on_personal(&f);
+        let live_team = read_copy(&f.homes.primary, "x").unwrap().unwrap().text;
+        new_login(&f, "team", "zee@work.com", "acct-team", "rt-team-new", T1);
+
+        let running = std::rc::Rc::new(FakeSystem::new(true));
+        running.add(10, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT");
+        let done = update_live_surfaces(&f.env(), "team", &surfaces(&running)).unwrap();
+        assert_eq!(done, vec![(SurfaceKind::ChatgptDesktop, LiveUpdate::NeedsRestart { command: "agent-switch switch chatgpt-desktop team --restart".into() })]);
+        assert_eq!((*running.quit_calls.borrow(), running.terminated.borrow().len()), (0, 0), "the app is left alone");
+        assert_eq!(read_copy(&f.homes.primary, "x").unwrap().unwrap().text, live_team, "~/.codex is untouched");
+
+        let closed = std::rc::Rc::new(FakeSystem::new(true));
+        assert_eq!(update_live_surfaces(&f.env(), "team", &surfaces(&closed)).unwrap(), vec![(SurfaceKind::ChatgptDesktop, LiveUpdate::Updated)]);
+        assert_eq!(read_copy(&f.homes.primary, "x").unwrap().unwrap().login.fingerprint, crate::vault::lineage_fingerprint("rt-team-new"));
+        assert_eq!(update_live_surfaces(&f.env(), "team", &surfaces(&closed)).unwrap(), vec![(SurfaceKind::ChatgptDesktop, LiveUpdate::Current)]);
+    }
+
+    #[test]
+    fn an_account_that_no_surface_uses_is_not_written_anywhere_and_a_blocked_surface_is_reported() {
+        let f = Fixture::new();
+        app_on_team_cli_on_personal(&f);
+        let sys = std::rc::Rc::new(FakeSystem::new(true));
+        f.account("spare", "sp@x.com", "acct-spare", "rt-spare", T0);
+        new_login(&f, "spare", "sp@x.com", "acct-spare", "rt-spare-new", T1);
+        assert!(update_live_surfaces(&f.env(), "spare", &surfaces(&sys)).unwrap().is_empty());
+
+        // A login in the CLI's home that agent-switch has not saved is never overwritten.
+        write_shallow_auth(&f.homes.shallow, &auth_json("who@x.com", "acct-who", "plus", "rt-who", T1)).unwrap();
+        new_login(&f, "personal", "me@home.com", "acct-me", "rt-me-new", T1);
+        let done = update_live_surfaces(&f.env(), "personal", &surfaces(&sys)).unwrap();
+        let [(SurfaceKind::CodexCli, LiveUpdate::Failed { error, command })] = done.as_slice() else { panic!("{done:?}") };
+        assert!(error.contains("has not saved") && command == "agent-switch switch codex-cli personal", "{error}");
+        assert_eq!(read_copy(&f.homes.shallow, "x").unwrap().unwrap().login.account_id, "acct-who");
+    }
+
+    #[test]
+    fn a_new_sign_in_on_a_shared_codex_home_updates_it_once_through_the_app() {
+        use crate::config::Binding;
+        let f = Fixture::new();
+        let sys = std::rc::Rc::new(FakeSystem::new(true));
+        let team = f.account("team", "zee@work.com", "acct-team", "rt-team", T0);
+        write_auth(&f.homes.primary, &team).unwrap();
+        let mut cfg = Config::load(&f.paths).unwrap();
+        cfg.bind(SurfaceKind::ChatgptDesktop, Binding::parse("team")).unwrap();
+        cfg.bind(SurfaceKind::CodexCli, Binding::parse("team")).unwrap();
+        cfg.save(&f.paths).unwrap();
+        for kind in [SurfaceKind::ChatgptDesktop, SurfaceKind::CodexCli] {
+            crate::switch::activate(&f.env(), &cfg, surfaces(&sys)(kind).as_ref(), "team").unwrap();
+        }
+        new_login(&f, "team", "zee@work.com", "acct-team", "rt-team-new", T1);
+        let done = update_live_surfaces(&f.env(), "team", &surfaces(&sys)).unwrap();
+        assert_eq!(done, vec![(SurfaceKind::ChatgptDesktop, LiveUpdate::Updated)]);
+        assert_eq!(read_copy(&f.homes.primary, "x").unwrap().unwrap().login.fingerprint, crate::vault::lineage_fingerprint("rt-team-new"));
+    }
+
+    #[test]
+    fn a_new_sign_in_clears_a_dead_login_but_an_older_copy_does_not() {
+        use crate::state::{UsageRecord, UsageState};
+        let f = Fixture::new();
+        f.account("team", "zee@work.com", "acct-team", "rt-team", T1);
+        State::update(&f.paths, |s| {
+            s.usage.insert("team".into(), UsageRecord { state: UsageState::Dead, dead_fp: Some("old".into()), detail: Some("revoked".into()), ..Default::default() });
+        })
+        .unwrap();
+        let older = new_login(&f, "team", "zee@work.com", "acct-team", "rt-stale", T0);
+        assert!(!older.vault_written);
+        assert_eq!(State::load(&f.paths).unwrap().usage["team"].state, UsageState::Dead, "an older copy changes nothing");
+
+        let newer = new_login(&f, "team", "zee@work.com", "acct-team", "rt-team-new", T2);
+        assert!(newer.vault_written);
+        assert!(!State::load(&f.paths).unwrap().usage.contains_key("team"));
     }
 
     #[test]
