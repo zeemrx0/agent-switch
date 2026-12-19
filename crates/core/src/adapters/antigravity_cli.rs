@@ -1,6 +1,6 @@
 //! Antigravity CLI (`agy`) adapter.
 //!
-//! `agy` reads its login from one Keychain generic password (service `gemini`, account `antigravity`), in the
+//! `agy` reads its login from a Keychain generic password (service `gemini`, account `antigravity-unified` or legacy `antigravity`), in the
 //! go-keyring format (`providers::antigravity::decode_item`). A switch replaces that value and nothing else.
 //!
 //! * The vault slot of an account is the decoded login JSON, every key kept. The slot fingerprint is that of
@@ -37,6 +37,7 @@ use crate::vault::Slot;
 /// `agy`'s Keychain item.
 pub const LIVE_SERVICE: &str = "gemini";
 pub const LIVE_ACCOUNT: &str = "antigravity";
+pub const UNIFIED_ACCOUNT: &str = "antigravity-unified";
 /// Overrides the Keychain service of the live item in test and debug builds only; release builds always use
 /// `gemini`. Tests point it at an item that cannot exist, so they never read the real login.
 pub const SERVICE_ENV: &str = "AGENT_SWITCH_ANTIGRAVITY_SERVICE";
@@ -107,9 +108,18 @@ impl AntigravityCli {
         LIVE_SERVICE.to_string()
     }
 
-    /// The live login as JSON text, or `None` when `agy` is logged out.
+    /// The preferred live account and its decoded JSON, or `None` when logged out.
+    fn live_item(&self) -> Result<Option<(&'static str, String)>> {
+        for account in [UNIFIED_ACCOUNT, LIVE_ACCOUNT] {
+            if let Some(text) = self.live.get(&self.service(), account)? {
+                return Ok(Some((account, decode_item(&text)?)));
+            }
+        }
+        Ok(None)
+    }
+
     fn read_live(&self) -> Result<Option<String>> {
-        self.live.get(&self.service(), LIVE_ACCOUNT)?.map(|text| decode_item(&text)).transpose()
+        Ok(self.live_item()?.map(|(_, blob)| blob))
     }
 
     fn saved(&self, env: &Env) -> Result<Vec<Saved>> {
@@ -194,16 +204,16 @@ impl AntigravityCli {
         let mut out = Vec::new();
         let service = self.service();
         let in_use = Config::load(env.paths).is_ok_and(|c| c.surfaces.get(SurfaceKind::AntigravityCli).account_id().is_some());
-        match self.read_live() {
-            Err(e) => out.push(mk(Level::Fail, "antigravity storage", format!("Keychain item `{service}`/`{LIVE_ACCOUNT}`: {e}"))),
+        match self.live_item() {
+            Err(e) => out.push(mk(Level::Fail, "antigravity storage", format!("Keychain items `{service}`/`{UNIFIED_ACCOUNT}` and `{service}`/`{LIVE_ACCOUNT}`: {e}"))),
             Ok(None) => out.push(mk(
                 if in_use { Level::Warn } else { Level::Skip },
                 "antigravity storage",
-                format!("no login in Keychain item `{service}`/`{LIVE_ACCOUNT}` (agy is logged out or not used)"),
+                format!("no login in Keychain items `{service}`/`{UNIFIED_ACCOUNT}` or `{service}`/`{LIVE_ACCOUNT}` (agy is logged out or not used)"),
             )),
-            Ok(Some(blob)) => {
+            Ok(Some((account, blob))) => {
                 let fp = Login::parse(&blob).map(|l| l.fingerprint).unwrap_or_default();
-                out.push(mk(Level::Ok, "antigravity storage", format!("Keychain item `{service}`/`{LIVE_ACCOUNT}` holds a readable login (fingerprint {fp})")));
+                out.push(mk(Level::Ok, "antigravity storage", format!("Keychain item `{service}`/`{account}` holds a readable login (fingerprint {fp})")));
                 match self.current_identity(env) {
                     Ok(Some(Identity { account_id: None, .. })) => out.push(mk(
                         Level::Warn,
@@ -304,7 +314,8 @@ impl Surface for AntigravityCli {
         if live_is_target {
             return Ok(());
         }
-        self.live.set(&service, LIVE_ACCOUNT, &encode_item(&target))
+        let account = self.live_item()?.map(|(account, _)| account).unwrap_or(UNIFIED_ACCOUNT);
+        self.live.set(&service, account, &encode_item(&target))
     }
 }
 
@@ -385,6 +396,49 @@ mod tests {
         fn config(&self) -> Config {
             Config::load(&self.paths).unwrap()
         }
+    }
+
+    #[test]
+    fn imports_from_both_accounts_and_prefers_unified() {
+        for account in [UNIFIED_ACCOUNT, LIVE_ACCOUNT] {
+            let fx = Fixture::new();
+            let original = login_json("a@gmail.com", "a", "r", EXP);
+            let blob = format!("{},\"unified\":true}}", original.strip_suffix('}').unwrap());
+            fx.live.set(LIVE_SERVICE, account, &encode_item(&blob)).unwrap();
+            fx.agy.import_login(&fx.env(), Some("a"), None, false).unwrap();
+            assert_eq!(fx.slot("a").blob, decode_item(&encode_item(&blob)).unwrap());
+            assert!(fx.agy.doctor_checks(&fx.env()).iter().any(|c| c.level == Level::Ok && c.detail.contains(account)));
+        }
+        let fx = Fixture::new();
+        fx.sign_in("legacy@gmail.com", "l", "rl");
+        fx.live.set(LIVE_SERVICE, UNIFIED_ACCOUNT, &item("unified@gmail.com", "u", "ru", EXP)).unwrap();
+        assert_eq!(fx.agy.import_login(&fx.env(), Some("a"), None, false).unwrap().email, "unified@gmail.com");
+    }
+
+    #[test]
+    fn switch_writes_to_the_existing_account_or_unified_by_default() {
+        for account in [Some(UNIFIED_ACCOUNT), Some(LIVE_ACCOUNT), None] {
+            let fx = Fixture::new();
+            fx.add("a", "a@gmail.com", "a", "ra");
+            fx.add("b", "b@gmail.com", "b", "rb");
+            fx.live.delete(LIVE_SERVICE, LIVE_ACCOUNT).unwrap();
+            if let Some(account) = account {
+                fx.live.set(LIVE_SERVICE, account, &item("a@gmail.com", "a", "ra", EXP)).unwrap();
+            }
+            let staged = fx.agy.stage(&fx.env(), fx.config().account("b").unwrap()).unwrap();
+            fx.agy.apply(&fx.env(), staged).unwrap();
+            let written = fx.live.get(LIVE_SERVICE, account.unwrap_or(UNIFIED_ACCOUNT)).unwrap().unwrap();
+            assert_eq!(decode_item(&written).unwrap(), fx.slot("b").blob);
+        }
+        let fx = Fixture::new();
+        fx.add("a", "a@gmail.com", "a", "ra");
+        fx.add("b", "b@gmail.com", "b", "rb");
+        let legacy = fx.live.get(LIVE_SERVICE, LIVE_ACCOUNT).unwrap().unwrap();
+        fx.live.set(LIVE_SERVICE, UNIFIED_ACCOUNT, &item("a@gmail.com", "a", "ra", EXP)).unwrap();
+        let staged = fx.agy.stage(&fx.env(), fx.config().account("b").unwrap()).unwrap();
+        fx.agy.apply(&fx.env(), staged).unwrap();
+        assert_eq!(fx.live.get(LIVE_SERVICE, LIVE_ACCOUNT).unwrap().unwrap(), legacy);
+        assert_eq!(decode_item(&fx.live.get(LIVE_SERVICE, UNIFIED_ACCOUNT).unwrap().unwrap()).unwrap(), fx.slot("b").blob);
     }
 
     #[test]
@@ -589,8 +643,10 @@ mod tests {
             }
             fn get(&self, s: &str, a: &str) -> Result<Option<String>> {
                 let got = self.inner.get(s, a);
-                if let Some(v) = self.pending.lock().unwrap().take() {
+                if a == LIVE_ACCOUNT {
+                    if let Some(v) = self.pending.lock().unwrap().take() {
                     self.inner.set(s, a, &v)?;
+                    }
                 }
                 got
             }
@@ -645,6 +701,7 @@ mod tests {
         let checks = f.agy.doctor_checks(&f.env());
         let storage = checks.iter().find(|c| c.name == "antigravity storage").unwrap();
         assert_eq!(storage.level, Level::Skip, "not in use: {}", storage.detail);
+        assert!(storage.detail.contains(UNIFIED_ACCOUNT) && storage.detail.contains(LIVE_ACCOUNT));
         let version = checks.iter().find(|c| c.name == "agy version").unwrap();
         assert_eq!(version.level, Level::Skip, "{}", version.detail);
 
