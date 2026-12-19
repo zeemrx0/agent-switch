@@ -132,8 +132,8 @@ impl AntigravityCli {
 
     /// Save the live `agy` login as account `id`. Safe to repeat: a second run with the same login changes
     /// nothing. Never deletes the Keychain item. `dry_run` reports without writing.
-    pub fn import_login(&self, env: &Env, id: &str, label: Option<&str>, dry_run: bool) -> Result<Imported> {
-        crate::config::validate_account_id(id)?;
+    pub fn import_login(&self, env: &Env, id: Option<&str>, label: Option<&str>, dry_run: bool) -> Result<Imported> {
+        if let Some(id) = id { crate::config::validate_account_id(id)?; }
         let blob = self.read_live()?.ok_or_else(|| {
             Error::NotFound("an Antigravity login in the Keychain. Run `agy`, sign in, then run this command again".into())
         })?;
@@ -144,6 +144,16 @@ impl AntigravityCli {
             .ok_or_else(|| Error::Invalid("the Antigravity login names no account (no id_token_email); sign in again in agy".into()))?;
         let config = Config::load(env.paths)?;
         let same_email = |a: &Account| a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&email));
+        let generated;
+        let id = match id {
+            Some(id) => id,
+            None => {
+                generated = config.accounts.iter().find(|a| a.provider == PROVIDER && same_email(a))
+                    .map(|a| a.id.clone()).unwrap_or_else(|| free_id(&config, &suggest_id(&email)));
+                &generated
+            }
+        };
+        crate::config::validate_account_id(id)?;
         if let Some(other) = config.accounts.iter().find(|a| a.provider == PROVIDER && a.id != id && same_email(a)) {
             return Err(Error::Invalid(format!("this Antigravity account is already saved as `{}`", other.id)));
         }
@@ -298,6 +308,22 @@ impl Surface for AntigravityCli {
     }
 }
 
+fn suggest_id(email: &str) -> String {
+    let local: String = email.split('@').next().unwrap_or("").to_lowercase().chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }).collect();
+    let local = local.trim_matches('-');
+    let base = if local.is_empty() { "agy".to_string() } else { format!("agy-{local}") };
+    base.chars().take(32).collect::<String>().trim_end_matches('-').to_string()
+}
+
+fn free_id(config: &Config, base: &str) -> String {
+    (1u32..).map(|n| if n == 1 { base.to_string() } else {
+        let suffix = format!("-{n}");
+        let head: String = base.chars().take(32 - suffix.len()).collect();
+        format!("{}{suffix}", head.trim_end_matches('-'))
+    }).find(|id| config.account(id).is_none()).expect("an unused id exists")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,7 +375,7 @@ mod tests {
 
         fn add(&self, id: &str, email: &str, access: &str, refresh: &str) {
             self.sign_in(email, access, refresh);
-            self.agy.import_login(&self.env(), id, None, false).unwrap();
+            self.agy.import_login(&self.env(), Some(id), None, false).unwrap();
         }
 
         fn slot(&self, id: &str) -> Slot {
@@ -362,14 +388,33 @@ mod tests {
     }
 
     #[test]
+    fn automatic_ids_create_refresh_avoid_collisions_and_fit() {
+        let f = Fixture::new();
+        f.sign_in("First.Last@example.com", "a", "r1");
+        let first = f.agy.import_login(&f.env(), None, None, false).unwrap();
+        assert_eq!(first.id, "agy-first-last");
+        assert!(first.created);
+        f.sign_in("first.last@EXAMPLE.com", "b", "r2");
+        let refreshed = f.agy.import_login(&f.env(), None, None, false).unwrap();
+        assert_eq!(refreshed.id, first.id);
+        assert!(!refreshed.created && refreshed.vault_written);
+        f.sign_in("first+last@example.com", "c", "r3");
+        assert_eq!(f.agy.import_login(&f.env(), None, None, false).unwrap().id, "agy-first-last-2");
+        f.sign_in("abcdefghijklmnopqrstuvwxyz123456789@example.com", "d", "r4");
+        let long = f.agy.import_login(&f.env(), None, None, false).unwrap();
+        assert!(long.id.len() <= 32);
+        crate::config::validate_account_id(&long.id).unwrap();
+    }
+
+    #[test]
     fn add_saves_the_live_login_and_a_second_run_changes_nothing() {
         let f = Fixture::new();
         f.sign_in("me@gmail.com", "ya29.a", "1//rt-a");
-        let dry = f.agy.import_login(&f.env(), "a", Some("Me"), true).unwrap();
+        let dry = f.agy.import_login(&f.env(), Some("a"), Some("Me"), true).unwrap();
         assert!(dry.dry_run && dry.created && dry.vault_written);
         assert!(f.vault.get("a", "antigravity-oauth").unwrap().is_none() && f.config().accounts.is_empty(), "a dry run writes nothing");
 
-        let done = f.agy.import_login(&f.env(), "a", Some("Me"), false).unwrap();
+        let done = f.agy.import_login(&f.env(), Some("a"), Some("Me"), false).unwrap();
         assert!(done.created && done.vault_written && done.email == "me@gmail.com");
         let acct = f.config().account("a").unwrap().clone();
         assert_eq!((acct.provider, acct.label.as_str(), acct.email.as_deref()), (Provider::Antigravity, "Me", Some("me@gmail.com")));
@@ -378,7 +423,7 @@ mod tests {
         assert_eq!(slot.fingerprint, lineage_fingerprint("1//rt-a"));
 
         let config_before = std::fs::read_to_string(f.paths.config_file()).unwrap();
-        let again = f.agy.import_login(&f.env(), "a", None, false).unwrap();
+        let again = f.agy.import_login(&f.env(), Some("a"), None, false).unwrap();
         assert!(!again.created && !again.vault_written);
         assert_eq!(f.slot("a"), slot, "the slot, with its time, is untouched");
         assert_eq!(std::fs::read_to_string(f.paths.config_file()).unwrap(), config_before);
@@ -388,20 +433,20 @@ mod tests {
     #[test]
     fn add_refuses_without_a_login_and_for_mismatched_accounts() {
         let f = Fixture::new();
-        let err = f.agy.import_login(&f.env(), "a", None, false).unwrap_err().to_string();
+        let err = f.agy.import_login(&f.env(), Some("a"), None, false).unwrap_err().to_string();
         assert!(err.contains("Run `agy`, sign in"), "{err}");
         f.add("a", "me@gmail.com", "ya29.a", "1//rt-a");
         // The same Google account under another id.
-        let err = f.agy.import_login(&f.env(), "b", None, false).unwrap_err().to_string();
+        let err = f.agy.import_login(&f.env(), Some("b"), None, false).unwrap_err().to_string();
         assert!(err.contains("already saved as `a`"), "{err}");
         // Another Google account under an existing id.
         f.sign_in("other@gmail.com", "ya29.b", "1//rt-b");
-        let err = f.agy.import_login(&f.env(), "a", None, false).unwrap_err().to_string();
+        let err = f.agy.import_login(&f.env(), Some("a"), None, false).unwrap_err().to_string();
         assert!(err.contains("different Antigravity account"), "{err}");
         // An id of another provider.
         Config::update(&f.paths, |c| c.add_account(Account { id: "c".into(), provider: Provider::Claude, label: "c".into(), email: None, uuid: None })).unwrap();
-        assert!(f.agy.import_login(&f.env(), "c", None, false).unwrap_err().to_string().contains("claude account"));
-        assert!(f.agy.import_login(&f.env(), "Bad Id", None, false).is_err());
+        assert!(f.agy.import_login(&f.env(), Some("c"), None, false).unwrap_err().to_string().contains("claude account"));
+        assert!(f.agy.import_login(&f.env(), Some("Bad Id"), None, false).is_err());
     }
 
     #[test]
@@ -505,7 +550,7 @@ mod tests {
     fn an_older_login_of_another_chain_with_the_same_email_never_replaces_the_saved_one() {
         let f = Fixture::new();
         f.sign_in_until("a@gmail.com", "ya29.a2", "1//rt-a2", LATER);
-        f.agy.import_login(&f.env(), "a", None, false).unwrap();
+        f.agy.import_login(&f.env(), Some("a"), None, false).unwrap();
         f.add("b", "b@gmail.com", "ya29.b", "1//rt-b");
         let newer = f.slot("a");
         // A running session on the old chain writes it back over the item.
@@ -523,7 +568,7 @@ mod tests {
     fn a_live_login_older_than_its_saved_copy_does_not_replace_it() {
         let f = Fixture::new();
         f.sign_in_until("a@gmail.com", "ya29.a-refreshed", "1//rt-a", LATER);
-        f.agy.import_login(&f.env(), "a", None, false).unwrap();
+        f.agy.import_login(&f.env(), Some("a"), None, false).unwrap();
         f.add("b", "b@gmail.com", "ya29.b", "1//rt-b");
         let refreshed = f.slot("a");
         f.sign_in("a@gmail.com", "ya29.a-old", "1//rt-a");

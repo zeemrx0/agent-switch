@@ -248,7 +248,7 @@ fn add_antigravity_cli_without_a_login_says_to_sign_in_with_agy_and_writes_nothi
     let o = run(home.path(), &["add", "antigravity-cli", "--id", "g", "--dry-run"]);
     assert!(!o.status.success() && text(&o).contains("Run `agy`, sign in"), "{}", text(&o));
     let o = run(home.path(), &["add", "antigravity-cli"]);
-    assert!(!o.status.success() && text(&o).contains("--id"), "{}", text(&o));
+    assert!(!o.status.success() && text(&o).contains("Run `agy`, sign in"), "{}", text(&o));
     assert!(!config_path(home.path()).exists());
 }
 

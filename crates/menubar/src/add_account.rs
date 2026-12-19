@@ -28,8 +28,7 @@ const SETUP_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
 pub enum Flow {
     /// Sign in a new account.
     New,
-    /// Save the login that the provider's own app already holds. Antigravity has only this flow: `agy`
-    /// signs in on its own, and the CLI saves what it holds.
+    /// Save the login that the provider's own app already holds.
     Current,
 }
 
@@ -40,7 +39,8 @@ fn script_name(provider: Provider, flow: Flow) -> &'static str {
         (Provider::Claude, Flow::Current) => "save-login-claude.command",
         (Provider::Openai, Flow::New) => "add-account-openai.command",
         (Provider::Openai, Flow::Current) => "save-login-openai.command",
-        (Provider::Antigravity, _) => "add-account-antigravity.command",
+        (Provider::Antigravity, Flow::New) => "add-account-antigravity.command",
+        (Provider::Antigravity, Flow::Current) => "save-login-antigravity.command",
     }
 }
 
@@ -58,7 +58,8 @@ fn provider_lines(provider: Provider, flow: Flow) -> &'static str {
         (Provider::Openai, Flow::Current) => {
             "echo \"Saving the login that Codex already holds.\"\n\"$bin\" add openai --from-file \"$HOME/.codex/auth.json\"\n"
         }
-        (Provider::Antigravity, _) => {
+        (Provider::Antigravity, Flow::Current) => "echo \"Saving the login that agy already holds.\"\n\"$bin\" add antigravity-cli\n",
+        (Provider::Antigravity, Flow::New) => {
             "echo \"Sign in with agy first; this saves the login agy holds.\"\n\
              printf 'Account id (a-z, 0-9, - or _): '\n\
              read -r id\n\
@@ -219,7 +220,9 @@ mod tests {
         let openai = script(Provider::Openai, Flow::Current);
         assert!(openai.contains("\"$bin\" add openai --from-file \"$HOME/.codex/auth.json\"\n"), "{openai}");
         assert!(!openai.contains("claude-cli") && !claude.contains("openai"));
-        assert_eq!(script(Provider::Antigravity, Flow::Current), script(Provider::Antigravity, Flow::New), "agy has one flow: save the login it holds");
+        let agy = script(Provider::Antigravity, Flow::Current);
+        assert!(agy.contains("\"$bin\" add antigravity-cli\n") && !agy.contains("read -r id") && !agy.contains("--id"));
+        assert_eq!(script_name(Provider::Antigravity, Flow::Current), "save-login-antigravity.command");
         assert_ne!(script_name(Provider::Claude, Flow::Current), script_name(Provider::Claude, Flow::New));
     }
 

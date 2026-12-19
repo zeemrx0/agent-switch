@@ -2,17 +2,13 @@
 
 use agent_switch_core::adapters::antigravity_cli::AntigravityCli;
 use agent_switch_core::config::mask_email;
-use agent_switch_core::{Error, Result};
+use agent_switch_core::Result;
 
 use crate::commands::{AddOptions, App};
 
 pub fn run(opts: &AddOptions) -> Result<i32> {
-    let id = opts
-        .id
-        .as_deref()
-        .ok_or_else(|| Error::Invalid("give the account a name with --id (sign in with `agy` first; this saves that login)".into()))?;
     let app = App::open()?;
-    let done = AntigravityCli::production().import_login(&app.env(), id, opts.label.as_deref(), opts.dry_run)?;
+    let done = AntigravityCli::production().import_login(&app.env(), opts.id.as_deref(), opts.label.as_deref(), opts.dry_run)?;
     let verb = match (done.dry_run, done.created, done.vault_written) {
         (_, false, false) => "already saved",
         (true, true, _) => "would add",

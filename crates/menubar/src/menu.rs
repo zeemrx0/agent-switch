@@ -640,9 +640,9 @@ pub fn build(config: &Config, state: &State, ctx: &Ctx) -> Vec<Entry> {
     }
     let mut add: Vec<Entry> = Provider::ALL.into_iter().map(|p| Entry::item(format!("{}…", provider_title(p)), Action::AddAccount(p))).collect();
     add.push(Entry::Separator);
-    // Antigravity has no row here: its item above already saves the login that `agy` holds.
     add.push(Entry::item("Import current Claude Code login", Action::SaveCurrentLogin(Provider::Claude)));
     add.push(Entry::item("Import current ChatGPT and Codex login", Action::SaveCurrentLogin(Provider::Openai)));
+    add.push(Entry::item("Import current Antigravity login", Action::SaveCurrentLogin(Provider::Antigravity)));
     out.push(Entry::Submenu { text: "Add account".into(), entries: add });
     out.extend(footer(config, ctx));
     out
@@ -1085,6 +1085,7 @@ Claude >
                 Entry::Separator,
                 Entry::item("Import current Claude Code login", Action::SaveCurrentLogin(Provider::Claude)),
                 Entry::item("Import current ChatGPT and Codex login", Action::SaveCurrentLogin(Provider::Openai)),
+                Entry::item("Import current Antigravity login", Action::SaveCurrentLogin(Provider::Antigravity)),
             ]
         );
         assert!(!to_text(&menu).contains("Add account…"), "no per-provider rows");
