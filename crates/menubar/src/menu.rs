@@ -662,7 +662,7 @@ pub fn error_menu(message: &str, ctx: &Ctx) -> Vec<Entry> {
 
 /// The app version, as a disabled line above "Quit".
 fn version_entry() -> Entry {
-    Entry::Label(format!("Version {}", env!("CARGO_PKG_VERSION")))
+    Entry::Label(format!("Version {}", agent_switch_core::VERSION))
 }
 
 /// Plain text of the menu, for `--print-menu` and for reading test failures.
@@ -1349,7 +1349,7 @@ Claude >
 
     #[test]
     fn the_footer_shows_the_app_version_right_above_quit() {
-        let version = Entry::Label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+        let version = Entry::Label(format!("Version {}", agent_switch_core::VERSION));
         for menu in [build(&config(), &State::default(), &ctx()), error_menu("broken", &ctx())] {
             let n = menu.len();
             assert_eq!(menu[n - 2], version, "{}", to_text(&menu));

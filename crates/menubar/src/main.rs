@@ -80,7 +80,7 @@ fn main() {
         Some("--print-menu") => print_menu(),
         Some("--notify-test") => run_notify_test(),
         Some("--version") => {
-            println!("agent-switch-menubar {}", env!("CARGO_PKG_VERSION"));
+            println!("agent-switch-menubar {}", agent_switch_core::VERSION);
             0
         }
         Some("--help" | "-h") => {

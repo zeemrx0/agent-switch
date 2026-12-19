@@ -59,6 +59,8 @@ brew install zeemrx0/tap/agent-switch
 
 ### Build from a checkout
 
+For development, run `scripts/dev-install.sh` to build and start a separate bundle. Its version includes `-dev.` and the Git commit.
+
 To build and install from a checkout without Homebrew:
 
 ```sh

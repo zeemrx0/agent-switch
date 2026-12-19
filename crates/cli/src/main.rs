@@ -12,7 +12,7 @@ use std::io::Write;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "agent-switch", version, about = "Switch Claude, ChatGPT and Antigravity accounts per surface")]
+#[command(name = "agent-switch", version = agent_switch_core::VERSION, about = "Switch Claude, ChatGPT and Antigravity accounts per surface")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

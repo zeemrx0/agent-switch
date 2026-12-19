@@ -31,3 +31,9 @@ pub mod verify;
 pub mod watcher;
 
 pub use error::{Error, Result};
+
+/// Version displayed by the application and CLI.
+pub const VERSION: &str = match option_env!("AGENT_SWITCH_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
