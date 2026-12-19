@@ -494,6 +494,7 @@ pub(crate) mod testkit {
                 let slot = Slot { blob: blob((T0 as i64 + exp) as u64, &rt), fingerprint: lineage_fingerprint(&rt), refreshed_at: 1 };
                 vault.put(id, provider.store(), &slot).unwrap();
             }
+            config.surfaces = Default::default();
             config.save(&paths).unwrap();
             Fixture { _home: home, paths, vault, config, api: FakeApi::default() }
         }

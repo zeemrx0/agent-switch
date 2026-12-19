@@ -471,7 +471,20 @@ impl Config {
         if self.account(&account.id).is_some() {
             return Err(Error::Config(format!("account `{}` already exists", account.id)));
         }
+        let first = !self.accounts.iter().any(|a| a.provider == account.provider);
+        let provider = account.provider;
+        let id = account.id.clone();
         self.accounts.push(account);
+        if first {
+            for kind in SurfaceKind::ALL {
+                if kind.provider() == provider
+                    && kind != SurfaceKind::ClaudeDesktop
+                    && self.surfaces.get(kind) == &Binding::Unmanaged
+                {
+                    *self.surfaces.slot(kind) = Binding::Account(id.clone());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -573,6 +586,37 @@ mod tests {
 
     fn acct(id: &str, provider: Provider) -> Account {
         Account { id: id.into(), provider, label: id.into(), email: None, uuid: None }
+    }
+
+    #[test]
+    fn first_accounts_bind_supported_surfaces_and_second_accounts_do_not_change_them() {
+        let mut c = Config::default();
+        for (provider, kinds) in [
+            (Provider::Claude, vec![SurfaceKind::ClaudeCli]),
+            (
+                Provider::Openai,
+                vec![SurfaceKind::CodexCli, SurfaceKind::ChatgptDesktop],
+            ),
+            (Provider::Antigravity, vec![SurfaceKind::AntigravityCli]),
+        ] {
+            let id = format!("first-{provider}");
+            c.add_account(acct(&id, provider)).unwrap();
+            for kind in &kinds {
+                assert_eq!(c.surfaces.get(*kind).account_id(), Some(id.as_str()));
+            }
+            c.add_account(acct(&format!("second-{provider}"), provider))
+                .unwrap();
+            for kind in &kinds {
+                assert_eq!(c.surfaces.get(*kind).account_id(), Some(id.as_str()));
+            }
+        }
+        assert_eq!(
+            *c.surfaces.get(SurfaceKind::ClaudeDesktop),
+            Binding::Unmanaged
+        );
+        assert!(SurfaceKind::ALL
+            .into_iter()
+            .all(|kind| c.priority.get(kind).is_empty()));
     }
 
     fn sample() -> Config {

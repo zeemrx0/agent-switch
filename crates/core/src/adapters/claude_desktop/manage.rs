@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::apfs_clone::{clone_runtime, clone_tree_verified, same_filesystem, tree_stats, RuntimeReport, TreeStats};
-use crate::config::Provider;
+use crate::config::{Binding, Provider};
 use crate::macos_apps::ProcInfo;
 use crate::state::State;
 
@@ -132,6 +132,16 @@ pub(super) fn register(paths: &Paths, id: &str, entry: ProfileEntry) -> Result<(
             }
         }
         r.profiles.insert(id.to_string(), entry);
+        Ok(())
+    })?;
+    Config::update(paths, |config| {
+        if config.surfaces.get(SurfaceKind::ClaudeDesktop) == &Binding::Unmanaged
+            && config
+                .account(id)
+                .is_some_and(|a| a.provider == Provider::Claude)
+        {
+            config.bind(SurfaceKind::ClaudeDesktop, Binding::Account(id.to_string()))?;
+        }
         Ok(())
     })
 }
@@ -1124,4 +1134,50 @@ fn release_original(paths: &Paths, id: &str, entry: &ProfileEntry) -> Result<()>
             .map_err(|e| Error::Invalid(format!("`{id}` was released, but its session-mirror record could not be renamed to `default`: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod auto_bind_tests {
+    use super::*;
+
+    #[test]
+    fn registration_binds_only_unmanaged_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        Config::update(&paths, |c| {
+            for id in ["first", "second"] {
+                c.add_account(Account {
+                    id: id.into(),
+                    provider: Provider::Claude,
+                    label: id.into(),
+                    email: None,
+                    uuid: None,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        begin_sign_in(&paths, "first", &dir.path().join("first")).unwrap();
+        for id in ["first", "second"] {
+            register(
+                &paths,
+                id,
+                ProfileEntry {
+                    dir: dir.path().join(id),
+                    protected: false,
+                    from: None,
+                },
+            )
+            .unwrap();
+            assert!(sign_in_in_progress(&paths, now_secs()).is_some());
+            assert_eq!(
+                Config::load(&paths)
+                    .unwrap()
+                    .surfaces
+                    .get(SurfaceKind::ClaudeDesktop)
+                    .account_id(),
+                Some("first")
+            );
+        }
+    }
 }

@@ -439,6 +439,7 @@ mod tests {
         for id in ["x", "y", "z"] {
             config.add_account(acct(id, Provider::Openai)).unwrap();
         }
+        config.surfaces = Default::default();
         config.bind(SurfaceKind::ClaudeCli, Binding::parse("a")).unwrap();
         config.auto.enabled = true;
         let mut state = State::default();

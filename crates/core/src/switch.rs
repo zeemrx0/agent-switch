@@ -362,7 +362,7 @@ mod tests {
     fn bind_saves_only_valid_bindings() {
         let f = fixture();
         assert!(bind(&f.paths, SurfaceKind::ClaudeCli, Binding::parse("gpt")).is_err());
-        assert_eq!(*Config::load(&f.paths).unwrap().surfaces.get(SurfaceKind::ClaudeCli), Binding::Unmanaged);
+        assert_eq!(Config::load(&f.paths).unwrap().surfaces.get(SurfaceKind::ClaudeCli).account_id(), Some("personal"));
         bind(&f.paths, SurfaceKind::ClaudeCli, Binding::parse("team")).unwrap();
         assert_eq!(Config::load(&f.paths).unwrap().surfaces.get(SurfaceKind::ClaudeCli).account_id(), Some("team"));
     }

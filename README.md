@@ -73,7 +73,7 @@ Open the app with `open "$HOME/Applications/Agent Switch.app"` and answer the no
 
 ### First launch
 
-The first time the app starts, it saves the logins that Claude Code and ChatGPT/Codex already hold, as if you had chosen "Import current Claude Code login" and "Import current ChatGPT and Codex login". "First time" means that `~/.config/agent-switch/config.toml` does not exist yet. The app creates that file at once, so the check runs only once. Each login is saved on its own: if one is missing or the save fails, the other is still saved. The Claude Code login comes from the "Claude Code-credentials" Keychain item. The ChatGPT login comes from `~/.codex/auth.json`. If nothing is saved, nothing is shown. The reason for each login that was not saved goes to `~/Library/Logs/agent-switch/menubar.log`. If something is saved, a notification says (and `menubar.log` records), for example, "Imported your Claude Code login (...) and ChatGPT login (...)." The menu lists the accounts. It binds no surface. It does not read Claude Desktop or Antigravity: save those from the "Add account" menu. macOS may ask once to let the app read the Keychain item. If a login was not saved (for example, you did not answer that prompt in time), choose **Add account > Import current Claude Code login** or **Import current ChatGPT and Codex login**.
+The first time the app starts, it saves the logins that Claude Code and ChatGPT/Codex already hold, as if you had chosen "Import current Claude Code login" and "Import current ChatGPT and Codex login". "First time" means that `~/.config/agent-switch/config.toml` does not exist yet. The app creates that file at once, so the check runs only once. Each login is saved on its own: if one is missing or the save fails, the other is still saved. The Claude Code login comes from the "Claude Code-credentials" Keychain item. The ChatGPT login comes from `~/.codex/auth.json`. If nothing is saved, nothing is shown. The reason for each login that was not saved goes to `~/Library/Logs/agent-switch/menubar.log`. If something is saved, a notification says (and `menubar.log` records), for example, "Imported your Claude Code login (...) and ChatGPT login (...)." The menu lists the accounts. First accounts receive default bindings as described under adding accounts. First launch does not import logins from Claude Desktop or Antigravity. Use the "Add account" menu to save those. macOS may ask once to let the app read the Keychain item. If a login was not saved (for example, you did not answer that prompt in time), choose **Add account > Import current Claude Code login** or **Import current ChatGPT and Codex login**.
 
 ### Shell setup
 
@@ -135,6 +135,8 @@ agent-switch add claude-desktop team-claude --from-profile <profile dir>
 # Antigravity CLI: sign in with `agy` first, then save that login
 agent-switch add antigravity-cli [--id work-agy] [--label Work]
 ```
+
+The first Claude account binds Claude CLI. It also binds Claude Desktop if it already has a registered Desktop profile, or when you use "Set up for Desktop" or `add claude-desktop` while Desktop is unmanaged. The first OpenAI account binds Codex CLI and ChatGPT Desktop. The first Antigravity account binds Antigravity CLI. Later accounts do not change bindings.
 
 The Antigravity id defaults to `agy-<email local part>`, or the id of a saved account with the same email.
 

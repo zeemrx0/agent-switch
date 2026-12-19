@@ -1627,3 +1627,19 @@ fn a_live_login_of_an_unconfirmed_identity_is_not_replaced_by_the_added_login_pa
     assert_eq!(fx.claude_json(), json_text);
     assert_eq!(fx.profiles.refresh_calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn first_claude_with_registered_profile_binds_desktop() {
+    use crate::adapters::claude_desktop::{ProfileEntry, Registry};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(dir.path());
+    Registry::update(&paths, |r| {
+        r.profiles.insert("first".into(), ProfileEntry { dir: dir.path().join("profile"), protected: false, from: None });
+        Ok(())
+    }).unwrap();
+    Config::update(&paths, |c| {
+        c.add_account(Account { id: "first".into(), provider: Provider::Claude, label: "first".into(), email: None, uuid: None })?;
+        bind_registered_desktop(&paths, c, "first", true)
+    }).unwrap();
+    assert_eq!(Config::load(&paths).unwrap().surfaces.get(SurfaceKind::ClaudeDesktop).account_id(), Some("first"));
+}

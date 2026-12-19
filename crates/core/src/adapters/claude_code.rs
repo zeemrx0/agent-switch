@@ -33,7 +33,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::config::{Account, Config, Provider, SurfaceKind};
+use crate::config::{Account, Binding, Config, Provider, SurfaceKind};
 use crate::doctor::{Check, Level};
 use crate::error::{Error, Result};
 use crate::fsutil::{ensure_private_dir, safe_write, WriteOpts};
@@ -980,13 +980,15 @@ impl ClaudeCode {
         State::update(env.paths, |s| s.clear_dead(&id))?;
         if created {
             Config::update(env.paths, |config| {
+                let first = !config.accounts.iter().any(|a| a.provider == Provider::Claude);
                 config.add_account(Account {
                     id: id.clone(),
                     provider: Provider::Claude,
                     label: label.map(str::to_string).unwrap_or_else(|| id.clone()),
                     email,
                     uuid: Some(uuid),
-                })
+                })?;
+                bind_registered_desktop(env.paths, config, &id, first)
             })?;
         }
         Ok(result)
@@ -1528,6 +1530,15 @@ impl Surface for ClaudeCode {
         let _legacy = DirLock::acquire(&setup.legacy_lock(), DirLockOpts::credentials())?;
         self.transact(env, &setup, &payload, &staged.account_id, &locked)
     }
+}
+
+fn bind_registered_desktop(paths: &crate::paths::Paths, config: &mut Config, id: &str, first: bool) -> Result<()> {
+    if first && config.surfaces.get(SurfaceKind::ClaudeDesktop) == &Binding::Unmanaged
+        && crate::adapters::claude_desktop::Registry::load(paths)?.profiles.contains_key(id)
+    {
+        config.bind(SurfaceKind::ClaudeDesktop, Binding::Account(id.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

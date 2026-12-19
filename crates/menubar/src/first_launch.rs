@@ -5,7 +5,7 @@
 //! `auth.json` is missing, an import fails), and two copies that start together cannot both import. Each
 //! provider is independent: one that fails or has no login never stops the other. The accounts are saved the
 //! same way `agent-switch add claude-cli --from-keychain-item "Claude Code-credentials"` and
-//! `agent-switch add openai --from-file ~/.codex/auth.json` do: no binding changes, and no other app (Claude
+//! `agent-switch add openai --from-file ~/.codex/auth.json` do: first accounts receive their default bindings, and no other app (Claude
 //! Desktop, Antigravity) is read.
 
 use agent_switch_core::adapters::claude_code::{ClaudeCode, Imported as ClaudeImported, LIVE_SERVICE};
@@ -81,7 +81,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use agent_switch_core::config::{Account, Provider};
+    use agent_switch_core::config::{Account, Provider, SurfaceKind};
     use agent_switch_core::error::Result;
     use agent_switch_core::keychain::{Keychain, MemoryKeychain};
     use agent_switch_core::paths::Paths;
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].provider, Provider::Claude);
         assert_eq!(config.accounts[0].id, "claude-jane");
-        assert_eq!(config.surfaces, Default::default(), "the import binds nothing");
+        assert_eq!(config.surfaces.get(SurfaceKind::ClaudeCli).account_id(), Some(config.accounts[0].id.as_str()));
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chatgpt_login_alone_is_saved_with_a_masked_notice_and_no_binding() {
+    fn a_chatgpt_login_alone_is_saved_with_a_masked_notice_and_default_bindings() {
         let fx = Fx::new();
         fx.codex_login(Some("bob@example.com"), "acct-1");
         let (notice, skipped) = saved(fx.check(Some("jane@example.com")));
@@ -254,7 +254,8 @@ mod tests {
         let config = Config::load(&fx.paths).unwrap();
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].provider, Provider::Openai);
-        assert_eq!(config.surfaces, Default::default(), "the import binds nothing");
+        assert_eq!(config.surfaces.get(SurfaceKind::CodexCli).account_id(), Some(config.accounts[0].id.as_str()));
+        assert_eq!(config.surfaces.get(SurfaceKind::ChatgptDesktop).account_id(), Some(config.accounts[0].id.as_str()));
     }
 
     #[test]
@@ -271,7 +272,8 @@ mod tests {
         let config = Config::load(&fx.paths).unwrap();
         let providers: Vec<_> = config.accounts.iter().map(|a| a.provider).collect();
         assert_eq!(providers, vec![Provider::Claude, Provider::Openai]);
-        assert_eq!(config.surfaces, Default::default(), "the import binds nothing");
+        assert_eq!(config.surfaces.get(SurfaceKind::ClaudeCli).account_id(), Some(config.accounts[0].id.as_str()));
+        assert_eq!(config.surfaces.get(SurfaceKind::CodexCli).account_id(), Some(config.accounts[1].id.as_str()));
     }
 
     #[test]

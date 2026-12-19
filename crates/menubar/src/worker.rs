@@ -599,6 +599,7 @@ mod tests {
         for (id, provider) in [("a", Provider::Claude), ("b", Provider::Claude)] {
             config.add_account(Account { id: id.into(), provider, label: id.to_uppercase(), email: None, uuid: None }).unwrap();
         }
+        config.surfaces = Default::default();
         config.save(&paths).unwrap();
         Home { _dir: dir, paths, vault: Vault::new(Arc::new(MemoryKeychain::new())) }
     }

@@ -781,6 +781,7 @@ mod tests {
         c.add_account(account("personal", Provider::Claude, "Personal")).unwrap();
         c.add_account(account("team", Provider::Claude, "Team")).unwrap();
         c.add_account(account("oa", Provider::Openai, "OpenAI Personal")).unwrap();
+        c.surfaces = Default::default();
         c.bind(SurfaceKind::ClaudeCli, Binding::parse("personal")).unwrap();
         c.bind(SurfaceKind::ClaudeDesktop, Binding::parse("team")).unwrap();
         c
@@ -896,6 +897,7 @@ mod tests {
         // The account of a provider without a desktop has no desktop choice.
         let mut g = config();
         g.add_account(account("g1", Provider::Antigravity, "G One")).unwrap();
+        g.bind(SurfaceKind::AntigravityCli, Binding::Unmanaged).unwrap();
         let menu = build(&g, &State::default(), &ctx());
         let kids = &find_row(&menu, "G One").children;
         assert_eq!(kids[0], Entry::choice("Use for CLI", false, Action::Bind(SurfaceKind::AntigravityCli, Binding::Account("g1".into()))));

@@ -574,7 +574,11 @@ fn a_protected_entry_whose_account_is_gone_does_not_block_registering_the_folder
     // The account still exists: the folder stays taken.
     assert!(register(&fx.paths, "team", entry()).is_err());
     // The account is gone, as after a release that stopped halfway: the orphan entry gives way.
-    Config::update(&fx.paths, |c| c.remove_account("personal").map(|_| ())).unwrap();
+    Config::update(&fx.paths, |c| {
+        c.bind(SurfaceKind::ClaudeCli, crate::config::Binding::Unmanaged)?;
+        c.bind(SurfaceKind::ClaudeDesktop, crate::config::Binding::Unmanaged)?;
+        c.remove_account("personal").map(|_| ())
+    }).unwrap();
     register(&fx.paths, "team", entry()).unwrap();
     let profiles = Registry::load(&fx.paths).unwrap().profiles;
     assert!(!profiles.contains_key("personal") && profiles["team"].dir == fx.default());

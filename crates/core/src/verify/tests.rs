@@ -218,6 +218,7 @@ fn put_busy_session(profile: &Path, uuid: &str) {
 fn an_unmanaged_surface_is_never_read_or_changed() {
     let b = Base::new();
     let (env, sys) = (b.env(), FakeSystem::new(true));
+    b.bind(SurfaceKind::ClaudeCli, "unmanaged");
     let surface = Fake::on(Some("team"));
     assert_eq!(heal(&ctx(&env, &sys), &surface), Outcome::Unmanaged);
     assert_eq!((surface.applied.get(), surface.restarts.get()), (0, 0));
