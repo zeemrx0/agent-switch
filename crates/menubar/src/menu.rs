@@ -50,6 +50,8 @@ pub enum Action {
     SetUpDesktop(String),
     /// Open Terminal on the `agent-switch add` command that saves the login the provider's own app holds.
     SaveCurrentLogin(Provider),
+    SignIn { kind: SurfaceKind, account: Option<String> },
+    OpenLogs,
     /// Remove an account from agent-switch, like `agent-switch remove`: its saved login leaves the vault and
     /// the config. The login that the provider's own app holds is not touched. The UI thread asks for
     /// confirmation before it sends this to the worker.
@@ -232,13 +234,21 @@ fn health_mark(health: &Health) -> &'static str {
     }
 }
 
-/// One disabled line per surface of the provider that has an unresolved problem, then a separator.
+/// The status or recovery action for each surface with an unresolved problem, then a separator.
 fn health_lines(state: &State, kinds: &[SurfaceKind]) -> Vec<Entry> {
     let mut out: Vec<Entry> = kinds
         .iter()
         .filter_map(|kind| {
             let h = state.health.get(kind)?;
-            Some(Entry::disabled(clean_to(&format!("{}: {} - {}", surface_name(*kind), health_mark(h), h.detail), MAX_NOTICE_CHARS)))
+            let surface = surface_name(*kind);
+            match h.status {
+                HealthStatus::NeedsSignIn => Some(Entry::item(
+                    format!("Sign in to {surface}…"),
+                    Action::SignIn { kind: *kind, account: h.account.clone() },
+                )),
+                HealthStatus::NeedsAttention => Some(Entry::disabled(format!("{surface} needs attention. Select its account to retry."))),
+                HealthStatus::Repairing => Some(Entry::disabled(format!("Checking {surface}…"))),
+            }
         })
         .collect();
     if !out.is_empty() {
@@ -394,7 +404,11 @@ fn account_entry(state: &State, account: &Account, surfaces: (SurfaceKind, Optio
         }
     }
     children.push(Entry::Separator);
-    children.extend(info_lines(rec, &usage, now));
+    if rec.is_some_and(|r| r.state == UsageState::Dead) {
+        children.push(Entry::item("Sign in again…", Action::SignIn { kind: cli, account: Some(id.to_string()) }));
+    } else {
+        children.extend(info_lines(rec, &usage, now));
+    }
     children.push(Entry::Separator);
     children.push(Entry::item("Log out", Action::LogOut(id.to_string())));
     // The row says so when a surface that uses the account does not really run on it.
@@ -546,7 +560,7 @@ fn login_entry(login: &LoginStatus) -> Entry {
         LoginStatus::Enabled => toggle("Start at login", true, Action::SetLoginItem(false)),
         LoginStatus::Disabled => toggle("Start at login", false, Action::SetLoginItem(true)),
         LoginStatus::NeedsApproval => toggle("Start at login (approve in System Settings)", false, Action::SetLoginItem(true)),
-        LoginStatus::Unavailable(why) => Entry::disabled(format!("Start at login (unavailable: {why})")),
+        LoginStatus::Unavailable(_) => Entry::disabled("Start at login (unavailable)"),
     }
 }
 
@@ -564,6 +578,7 @@ fn footer(config: &Config, ctx: &Ctx) -> Vec<Entry> {
         },
         Entry::Separator,
         login_entry(&ctx.login),
+        Entry::item("Open Logs", Action::OpenLogs),
     ];
     vec![Entry::Submenu { text: "Settings".into(), entries: settings }, version_entry(), Entry::item("Quit", Action::Quit)]
 }
@@ -649,10 +664,11 @@ pub fn build(config: &Config, state: &State, ctx: &Ctx) -> Vec<Entry> {
 }
 
 /// The menu when the config or the state cannot be read: the problem and the way out.
-pub fn error_menu(message: &str, ctx: &Ctx) -> Vec<Entry> {
+pub fn error_menu(ctx: &Ctx) -> Vec<Entry> {
     vec![
         Entry::Label("agent-switch cannot read its files".into()),
-        Entry::Label(clean(message)),
+        Entry::Label("Open Logs to find the file that needs attention.".into()),
+        Entry::item("Open Logs", Action::OpenLogs),
         Entry::Separator,
         login_entry(&ctx.login),
         version_entry(),
@@ -1235,8 +1251,8 @@ Claude >
 
         // The provider submenu says what differs, above the settings.
         let claude = submenu_of(&menu, "Claude");
-        assert_eq!(claude[0], Entry::disabled("Claude CLI: \u{26A0} repairing\u{2026} - the login is on another account"));
-        assert_eq!(claude[1], Entry::disabled("Claude Desktop: \u{26A0} needs sign-in - Team is signed out"));
+        assert_eq!(claude[0], Entry::disabled("Checking Claude CLI…"));
+        assert_eq!(claude[1], Entry::item("Sign in to Claude Desktop…", Action::SignIn { kind: SurfaceKind::ClaudeDesktop, account: None }));
         assert_eq!(claude[2], Entry::Separator);
         assert!(to_text(&menu).contains("Personal \u{26A0}"), "the plain form of the row carries the marker too");
 
@@ -1352,7 +1368,7 @@ Claude >
     #[test]
     fn the_footer_shows_the_app_version_right_above_quit() {
         let version = Entry::Label(format!("Version {}", agent_switch_core::VERSION));
-        for menu in [build(&config(), &State::default(), &ctx()), error_menu("broken", &ctx())] {
+        for menu in [build(&config(), &State::default(), &ctx()), error_menu(&ctx())] {
             let n = menu.len();
             assert_eq!(menu[n - 2], version, "{}", to_text(&menu));
             assert_eq!(menu[n - 1], Entry::item("Quit", Action::Quit));
@@ -1552,8 +1568,8 @@ Claude >
         let c = config();
         let text = to_text(&build(&c, &State::default(), &Ctx { watcher_running: false, ..ctx() }));
         assert!(text.starts_with("The watcher stopped"), "{text}");
-        let err = to_text(&error_menu("state.json: expected value", &ctx()));
-        assert!(err.contains("cannot read its files") && err.contains("expected value") && err.contains("Quit"), "{err}");
+        let err = to_text(&error_menu(&ctx()));
+        assert!(err.contains("cannot read its files") && err.contains("Open Logs") && err.contains("Quit"), "{err}");
     }
 
     #[test]

@@ -271,6 +271,13 @@ fn fingerprint_of(login: &Obj) -> Result<String> {
     Ok(lineage_fingerprint(token(login, "refreshToken")?))
 }
 
+/// A recognized OAuth record with missing credentials needs a fresh sign-in. Unknown storage formats
+/// still fail closed with their original diagnostic.
+fn live_fingerprint(login: &Obj) -> Result<String> {
+    oauth_of(login)?;
+    fingerprint_of(login).map_err(|_| Error::ClaudeLoginIncomplete("missing refresh token"))
+}
+
 fn is_shared(key: &str) -> bool {
     SHARED_KEYS.contains(&key)
 }
@@ -773,7 +780,7 @@ impl ClaudeCode {
     fn live_owner(&self, env: &Env, setup: &Setup, payload: &StagePayload) -> Result<Option<String>> {
         let (_, live_text) = self.read_live(setup)?;
         let Some(live) = live_text.as_deref().map(parse_login).transpose()? else { return Ok(None) };
-        let fp = fingerprint_of(&live)?;
+        let fp = live_fingerprint(&live)?;
         let probe = payload.probe.as_ref().filter(|p| token(&live, "accessToken").is_ok_and(|t| lineage_fingerprint(t) == p.access_fp));
         match classify(&fp, &self.saved_logins(env)?, probe.and_then(|p| p.uuid.as_deref())) {
             Owner::Account(id) => Ok(Some(id)),
@@ -794,7 +801,7 @@ impl ClaudeCode {
         let mut owner_slot: Option<(String, ClaudeSlot)> = None;
         let mut owner_account: Option<String> = None;
         if let Some(live_obj) = &live {
-            let fp = fingerprint_of(live_obj)?;
+            let fp = live_fingerprint(live_obj)?;
             let saved = self.saved_logins(env)?;
             let probe = payload.probe.as_ref().filter(|p| token(live_obj, "accessToken").is_ok_and(|t| lineage_fingerprint(t) == p.access_fp));
             let owner = classify(&fp, &saved, probe.and_then(|p| p.uuid.as_deref()));
@@ -924,8 +931,8 @@ impl ClaudeCode {
         let setup = self.setup(env);
         let text = self.live.get(&source.service, &setup.user)?.ok_or_else(|| Error::NotFound(format!("Keychain item `{}`", source.service)))?;
         let login = account_bound(&parse_login(&text)?);
-        let access = token(&login, "accessToken")?.to_string();
-        fingerprint_of(&login)?;
+        live_fingerprint(&login)?;
+        let access = token(&login, "accessToken").map_err(|_| Error::ClaudeLoginIncomplete("missing access token"))?.to_string();
 
         let config_account = source.config_json.as_ref().and_then(|p| {
             let obj: Obj = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
@@ -1439,7 +1446,7 @@ impl Surface for ClaudeCode {
         let (_, text) = self.read_live(&setup)?;
         let Some(text) = text else { return Ok(None) };
         let live = parse_login(&text)?;
-        let fp = fingerprint_of(&live)?;
+        let fp = live_fingerprint(&live)?;
         let saved = self.saved_logins(env)?;
         let config_account = self.oauth_account_in_config(&setup);
         let config_uuid = config_account.as_ref().and_then(|a| a.get("accountUuid")).and_then(Value::as_str).map(str::to_string);
@@ -1497,7 +1504,7 @@ impl Surface for ClaudeCode {
         let mut probe = None;
         if let (service, Some(text)) = self.read_live(&setup)? {
             let live = parse_login(&text)?;
-            let fp = fingerprint_of(&live)?;
+            let fp = live_fingerprint(&live)?;
             if !self.saved_logins(env)?.iter().any(|s| s.fp == fp) {
                 probe = Some(if self.offline_identity {
                     self.probe_unrefreshed(&setup, &live, &target)?

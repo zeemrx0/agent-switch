@@ -73,7 +73,7 @@ pub struct Health {
     /// Failed repairs in a row (or sightings of a problem only the user can fix).
     #[serde(default)]
     pub failures: u32,
-    /// Nothing is checked again before this time (unix seconds).
+    /// When the next scheduled repair check is due (unix seconds).
     #[serde(default)]
     pub retry_at: u64,
     /// The one notification for this problem has gone out (a failed or recurring repair, or something only the

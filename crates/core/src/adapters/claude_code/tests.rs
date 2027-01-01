@@ -841,6 +841,26 @@ fn unreadable_live_storage_fails_closed() {
     assert_eq!(fx.live_text(), "{\"somethingElse\":1}");
 }
 
+#[test]
+fn an_incomplete_live_oauth_record_prompts_for_sign_in_without_writing() {
+    let fx = Fx::new();
+    Config::update(&fx.paths, |c| c.bind(SurfaceKind::ClaudeCli, Binding::Account("personal".into()))).unwrap();
+    let adapter = fx.adapter();
+    let env = fx.env();
+    let sys = crate::macos_apps::fake::FakeSystem::default();
+    let ctx = crate::verify::Ctx { env: &env, sys: &sys, agent_switch: None, may_quit: true, may_repair: true };
+
+    let record = r#"{"claudeAiOauth":{"accessToken":"placeholder"}}"#;
+    fx.live.set(LIVE_SERVICE, USER, record).unwrap();
+    assert!(matches!(crate::verify::heal(&ctx, &adapter), crate::verify::Outcome::NeedsUser { sign_in: true, detail } if detail.contains("missing refresh token")));
+    assert!(matches!(fx.switch(&adapter, "team"), Err(Error::ClaudeLoginIncomplete("missing refresh token"))));
+    assert_eq!(fx.live_text(), record);
+    assert_eq!(State::load(&fx.paths).unwrap().active(SurfaceKind::ClaudeCli), None);
+
+    fx.set_live(&login("acc-P1", "ref-P1"));
+    assert_eq!(crate::verify::heal(&ctx, &adapter), crate::verify::Outcome::Verified { account: "personal".into() });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Locks
 // ---------------------------------------------------------------------------------------------

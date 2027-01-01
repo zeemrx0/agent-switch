@@ -16,6 +16,10 @@ pub enum Error {
     },
     #[error("keychain error: {0}")]
     Keychain(String),
+    #[error("Claude Code's current sign-in is incomplete ({0}). Sign in again in Claude Code")]
+    ClaudeLoginIncomplete(&'static str),
+    #[error("{0}")]
+    SignInRequired(String),
     #[error("value of {len} bytes does not fit the `security -i` stdin limit ({limit} bytes); refusing to fall back to argv")]
     TooLarge { len: usize, limit: usize },
     #[error("timed out after {0:?}")]

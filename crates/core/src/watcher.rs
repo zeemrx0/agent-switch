@@ -424,18 +424,32 @@ impl<'a> Watcher<'a> {
                 })?;
                 state = State::load(self.env.paths)?;
             }
-            if !manual && !self.heal_due(&state, kind, now) {
-                return Ok(None);
-            }
         }
-        self.last_verified.insert(kind, now);
+
+        let due = manual || self.heal_due(&state, kind, now);
+        let waiting_for_claude_login = kind == SurfaceKind::ClaudeCli
+            && state.health.get(&kind).is_some_and(|h| h.status == HealthStatus::NeedsSignIn);
+        if !due && !waiting_for_claude_login {
+            return Ok(None);
+        }
         let Some(healer) = &self.healer else { return Ok(None) };
         let surface = (healer.surfaces)(kind);
-        // Only repairs inside the window count, so the cap lifts by itself once they are old enough.
-        let may_repair = manual || state.recent_repairs.get(&kind).is_none_or(|r| r.iter().filter(|t| now.saturating_sub(**t) < HEAL_REPAIR_WINDOW_S).count() < HEAL_REPAIR_CAP);
-        let may_quit = manual || background_may_quit(kind, state.health.get(&kind));
-        let ctx = verify::Ctx { env: self.env, sys: healer.sys.as_ref(), agent_switch: healer.agent_switch.as_deref(), may_quit, may_repair };
-        let outcome = verify::heal(&ctx, surface.as_ref());
+        let outcome = if due {
+            // Only repairs inside the window count, so the cap lifts by itself once they are old enough.
+            let may_repair = manual || state.recent_repairs.get(&kind).is_none_or(|r| r.iter().filter(|t| now.saturating_sub(**t) < HEAL_REPAIR_WINDOW_S).count() < HEAL_REPAIR_CAP);
+            let may_quit = manual || background_may_quit(kind, state.health.get(&kind));
+            let ctx = verify::Ctx { env: self.env, sys: healer.sys.as_ref(), agent_switch: healer.agent_switch.as_deref(), may_quit, may_repair };
+            verify::heal(&ctx, surface.as_ref())
+        } else {
+            // A fresh Claude login can clear the menu warning before the next scheduled repair.
+            // While sign-in is still underway, leave credentials and the notification schedule alone.
+            let Some(account) = &account else { return Ok(None) };
+            if !matches!(verify::identity_drift(self.env, surface.as_ref(), account), Ok(None)) {
+                return Ok(None);
+            }
+            verify::Outcome::Verified { account: account.clone() }
+        };
+        self.last_verified.insert(kind, now);
         self.record_health(kind, &outcome, account.as_deref(), now)?;
         Ok(Some(outcome))
     }
@@ -1752,6 +1766,26 @@ mod tests {
         // Once the surface checks out, the marker and the escalation are gone.
         r.run(|w| w.record_health(CLI, &verify::Outcome::Verified { account: "a".into() }, None, T0 + 900).unwrap());
         assert_eq!(health_of(&r, CLI), None);
+    }
+
+    #[test]
+    fn a_claude_sign_in_clears_the_warning_before_the_scheduled_retry() {
+        let r = healing(Some("b"));
+        let needs = verify::Outcome::NeedsUser { sign_in: true, detail: "Claude Code sign-in is incomplete".into() };
+        r.run(|w| {
+            w.record_health(CLI, &needs, Some("a"), T0).unwrap();
+            let warning = health_of(&r, CLI).unwrap();
+
+            w.heal_all(T0 + MAX_SLEEP_S);
+            assert_eq!(health_of(&r, CLI), Some(warning), "a different live account does not clear the warning");
+            assert_eq!(repair_attempts(&r), 0, "checking for a recovered sign-in never switches accounts");
+
+            r.world.lock().unwrap().live = Some("a".into());
+            w.heal_all(T0 + 2 * MAX_SLEEP_S);
+            assert_eq!(health_of(&r, CLI), None);
+        });
+        assert_eq!(repair_attempts(&r), 0);
+        assert!(r.events().is_empty());
     }
 
     #[test]

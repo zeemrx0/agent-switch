@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use agent_switch_core::config::Provider;
+use agent_switch_core::config::{Provider, SurfaceKind};
 use agent_switch_core::fsutil::{ensure_private_dir, safe_write, WriteOpts};
 use agent_switch_core::paths::Paths;
 use agent_switch_core::{Error, Result};
@@ -135,6 +135,32 @@ pub fn open_terminal(paths: &Paths, provider: Provider, flow: Flow) -> Result<()
     open_script(&write_script(paths, provider, flow)?)
 }
 
+fn sign_in_script(kind: SurfaceKind, account: Option<&str>, live_claude: bool, bundled: Option<&Path>) -> String {
+    let id = account.map_or_else(String::new, |id| format!(" --id {}", shell_quote(id)));
+    let body = match kind {
+        SurfaceKind::ClaudeCli if live_claude => format!(
+            "echo 'Sign in to Claude Code in your browser. Return here when it finishes.'\nclaude auth login && \"$bin\" add claude-cli --from-keychain-item \"Claude Code-credentials\"{id}\n"
+        ),
+        SurfaceKind::ClaudeCli => format!(
+            "echo 'In Claude Code, type /login. Once the sign-in is saved, type /exit.'\n\"$bin\" add claude-cli{id}\n"
+        ),
+        SurfaceKind::CodexCli | SurfaceKind::ChatgptDesktop => format!("\"$bin\" add openai{id}\n"),
+        SurfaceKind::AntigravityCli => format!(
+            "echo 'Sign in to the account in agy, then press Return here to save the login.'\nread -r reply && \"$bin\" add antigravity-cli{id}\n"
+        ),
+        SurfaceKind::ClaudeDesktop => unreachable!("Claude Desktop signs in inside its profile"),
+    };
+    wrap(&body, bundled, "Sign-in saved. You can return to Agent Switch.", "The sign-in could not be saved. Check the message above before retrying.")
+}
+
+/// Account ids come from the config and are safe to use in the script name.
+pub fn open_sign_in(paths: &Paths, kind: SurfaceKind, account: Option<&str>, live_claude: bool) -> Result<()> {
+    let suffix = account.map_or_else(|| "current".into(), |id| format!("account-{id}"));
+    let mode = if live_claude { "live" } else { "saved" };
+    let file = write_private(paths, &format!("sign-in-{kind}-{mode}-{suffix}.command"), &sign_in_script(kind, account, live_claude, bundled_cli().as_deref()))?;
+    open_script(&file)
+}
+
 /// Open Terminal on the script that sets up Claude Desktop for `account`. Each call writes a new file, so a
 /// second click cannot replace a script that Terminal has not read yet. The account id reaches the script
 /// only as a quoted word, never in a path. Setup scripts older than `SETUP_KEEP` are removed first.
@@ -224,6 +250,14 @@ mod tests {
         assert!(agy.contains("\"$bin\" add antigravity-cli\n") && !agy.contains("read -r id") && !agy.contains("--id"));
         assert_eq!(script_name(Provider::Antigravity, Flow::Current), "save-login-antigravity.command");
         assert_ne!(script_name(Provider::Claude, Flow::Current), script_name(Provider::Claude, Flow::New));
+    }
+
+    #[test]
+    fn claude_sign_in_repairs_the_live_profile_only_when_it_needs_a_login() {
+        let live = sign_in_script(SurfaceKind::ClaudeCli, Some("team"), true, None);
+        assert!(live.contains("claude auth login && \"$bin\" add claude-cli --from-keychain-item \"Claude Code-credentials\" --id 'team'"), "{live}");
+        let isolated = sign_in_script(SurfaceKind::ClaudeCli, Some("team"), false, None);
+        assert!(isolated.contains("\"$bin\" add claude-cli --id 'team'") && !isolated.contains("auth login"), "{isolated}");
     }
 
     #[test]

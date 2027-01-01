@@ -29,8 +29,9 @@ use agent_switch_core::codex_shim::{self, Change};
 use agent_switch_core::config::{Binding, Config, SurfaceKind};
 use agent_switch_core::macos_apps::{QuitOpts, SystemApps};
 use agent_switch_core::paths::Paths;
+use agent_switch_core::policy;
 use agent_switch_core::security_cli::SecurityCli;
-use agent_switch_core::state::now_secs;
+use agent_switch_core::state::{now_secs, State};
 use agent_switch_core::surface::{Env, Surface};
 use agent_switch_core::usage::LiveApi;
 use agent_switch_core::vault::Vault;
@@ -56,8 +57,8 @@ pub enum Report {
     Event(Event),
     /// Something the user should read: the result of a click, or why it did nothing. `dialog` also shows it in
     /// a dialog, for a click the user confirmed in one.
-    /// `failure` marks an action that did not finish; the app shows it in a dialog when notifications are off.
-    Notice { title: String, body: String, dialog: bool, failure: bool },
+    Notice { title: String, body: String, dialog: bool },
+    Failure { title: String, body: String, dialog: bool, button: Option<(&'static str, Action)> },
     /// A Desktop switch was refused because these sessions are mid-reply; the menu offers "Switch anyway".
     Busy { kind: SurfaceKind, account: Option<String>, titles: String },
     /// Config or state may have changed.
@@ -204,7 +205,7 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
             for why in skipped {
                 crate::log_line(&why);
             }
-            report(Report::Notice { title: "agent-switch".into(), body, dialog: false, failure: false });
+            report(Report::Notice { title: "agent-switch".into(), body, dialog: false });
             report(Report::Changed);
         }
     }
@@ -229,18 +230,23 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
                 let forceable = forceable_kind(&action);
                 let confirmed = matches!(action, Action::LogOut(_) | Action::EnableDefaultLink);
                 let switch = switch_target(&action);
-                let outcome = catch_unwind(AssertUnwindSafe(|| job.handle(action)));
+                let outcome = catch_unwind(AssertUnwindSafe(|| job.handle(action.clone())));
                 match outcome {
-                    Ok(Ok(Some(body))) => report(Report::Notice { title: "agent-switch".into(), body, dialog: confirmed, failure: false }),
+                    Ok(Ok(Some(body))) => report(Report::Notice { title: "agent-switch".into(), body, dialog: confirmed }),
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => {
-                        let text = e.to_string();
-                        if let (Some((kind, account)), Some(titles)) = (forceable, claude_desktop::session_mirror::busy_titles_in(&text)) {
+                        crate::log_line(&format!("menu action {action:?} failed: {e}"));
+                        if let (Some((kind, account)), Some(titles)) = (forceable, claude_desktop::session_mirror::busy_titles_in(&e.to_string())) {
                             report(Report::Busy { kind, account, titles });
+                            report(Report::Failure {
+                                title: "Claude is still working".into(),
+                                body: "Wait for Claude to finish and try again, or choose Switch anyway from the menu to end the current reply.".into(),
+                                dialog: false,
+                                button: None,
+                            });
+                        } else {
+                            report(action_failure(&paths, &action, &e, confirmed));
                         }
-                        // A log out's text starts with its own verdict, so it needs no title in front of it.
-                        let title = if confirmed { "agent-switch" } else { "agent-switch could not finish" };
-                        report(Report::Notice { title: title.into(), body: text, dialog: confirmed, failure: true });
                     }
                     Err(_) => break "an action panicked".to_string(),
                 }
@@ -255,6 +261,67 @@ fn run(report: Arc<dyn Fn(Report) + Send + Sync>, rx: mpsc::Receiver<Cmd>, ready
         }
     };
     report(Report::Exited(reason));
+}
+
+fn action_failure(paths: &Paths, action: &Action, error: &Error, confirmed: bool) -> Report {
+    let sign_in = match (error, action) {
+        (Error::ClaudeLoginIncomplete(_), _) => Some(SurfaceKind::ClaudeCli),
+        (Error::SignInRequired(_), Action::Verify(kind)) => Some(*kind),
+        _ => None,
+    };
+    if let Some(kind) = sign_in {
+        let config = Config::load(paths).ok();
+        let account = config.as_ref().and_then(|c| policy::current_account(c, &State::load(paths).unwrap_or_default(), kind));
+        let name = config.as_ref().zip(account.as_deref()).map(|(c, id)| label_of(c, id));
+        let who = name.map_or_else(|| "your account".to_string(), |name| format!("“{name}”"));
+        let place = if kind == SurfaceKind::ClaudeDesktop { "Claude Desktop" } else { "the Terminal window that opens" };
+        return Report::Failure {
+            title: format!("Sign in to {} again", surface_name(kind)),
+            body: format!("Choose Sign In and follow the prompts in {place} to sign in as {who}."),
+            dialog: true,
+            button: Some(("Sign In", Action::SignIn { kind, account })),
+        };
+    }
+
+    let body = match (error, action) {
+        (Error::LockBusy(_) | Error::Timeout(_), _) => "Wait for the current operation to finish, then try again.",
+        (Error::Keychain(_), _) => "Unlock your login keychain and approve any Keychain prompt, then try again.",
+        (Error::QuitVetoed { .. }, _) => "Answer the app’s open dialog, then try again.",
+        (Error::Config(_), _) => "Open Logs to find the config entry that needs attention. Correct it, then try again.",
+        (Error::Io { source, .. }, _) if source.kind() == std::io::ErrorKind::PermissionDenied => {
+            "Open Logs to find which file Agent Switch needs to access. Check its permissions, then try again."
+        }
+        (Error::SymlinkedFile(_) | Error::SymlinkedParent(_), _) => {
+            "Open Logs to find the linked settings file or folder. Use a regular file or folder there, then try again."
+        }
+        (Error::Invalid(why), _) if why.contains("waiting for a running Codex CLI process") => {
+            "Exit the running Codex CLI sessions, then select the account again."
+        }
+        (Error::Invalid(why), _) if why.contains("waiting for ChatGPT to close") || why.contains(agent_switch_core::adapters::chatgpt_desktop::IN_USE) => {
+            "Quit ChatGPT and exit any Codex CLI sessions using the same login. Then select the account again."
+        }
+        (Error::Invalid(why), Action::LogOut(_)) if why.contains("default folder is linked") => {
+            "Switch Claude Desktop to another account, or run `agent-switch default-link disable` in Terminal. Then try logging out again."
+        }
+        (_, Action::SignIn { kind: SurfaceKind::ClaudeDesktop, .. }) => "Open Claude Desktop from its account in the Claude menu and sign in there. Open Logs if it still won’t open.",
+        (_, Action::SignIn { .. } | Action::AddAccount(_) | Action::SaveCurrentLogin(_) | Action::SetUpDesktop(_)) => {
+            "Open Terminal and try again from the Agent Switch menu. Open Logs if Terminal still doesn’t open."
+        }
+        (_, Action::LogOut(_)) => "If Claude Desktop is using this account, switch it to another account before retrying. Open Logs for the reason this attempt failed.",
+        (_, Action::EnableDefaultLink) => "Quit Claude Desktop and try again. If the Dock setup still fails, open Logs for the reason.",
+        (_, Action::Verify(_) | Action::Bind(..) | Action::RelaunchApp(_) | Action::SwitchApp(..) | Action::ForceRelaunch { .. } | Action::Relaunch { .. }) => {
+            "Finish any work in the app you’re switching, then select the account again. If it still fails, open Logs for the reason."
+        }
+        _ => "Try the action again. If it still fails, open Logs for the reason.",
+    };
+    let title = match action {
+        Action::LogOut(_) => "Could not finish logging out",
+        Action::EnableDefaultLink => "Could not set up the Dock shortcut",
+        Action::SignIn { .. } => "Could not open sign-in",
+        Action::Verify(_) => "Could not check the account",
+        _ => "Could not finish the action",
+    };
+    Report::Failure { title: title.into(), body: body.into(), dialog: confirmed, button: Some(("Open Logs", Action::OpenLogs)) }
 }
 
 /// The `agent-switch` executable that a Codex wrapper calls: the one next to this app, else one installed
@@ -442,8 +509,10 @@ impl Job<'_> {
                     // Switching a Desktop app means quitting it, which only a Relaunch click may do.
                     return Ok(Some(format!("{} is bound to {label}. Choose Relaunch to switch the running app.", surface_name(kind))));
                 }
-                switch::activate(self.env, &config, surface_for(kind).as_ref(), id)
-                    .map_err(|e| Error::Invalid(format!("{} is bound to {label}, but switching failed: {e}", surface_name(kind))))?;
+                switch::activate(self.env, &config, surface_for(kind).as_ref(), id).map_err(|e| match e {
+                    Error::ClaudeLoginIncomplete(_) | Error::Keychain(_) | Error::LockBusy(_) => e,
+                    other => Error::Invalid(format!("{} is bound to {label}, but switching failed: {other}", surface_name(kind))),
+                })?;
                 Ok(Some(format!("{} now uses {label}.", surface_name(kind))))
             }
             Action::SetSurfaceAuto(kind, on) => {
@@ -488,6 +557,24 @@ impl Job<'_> {
                 add_account::open_terminal(paths, provider, Flow::Current)?;
                 Ok(Some(format!("Opened Terminal to save the current {} login.", provider_title(provider))))
             }
+            Action::SignIn { kind, account } => {
+                let config = Config::load(paths)?;
+                let account = account.as_deref().or(config.surfaces.get(kind).account_id());
+                if let Some(id) = account {
+                    if !config.account(id).is_some_and(|a| a.provider == kind.provider()) {
+                        return Err(Error::NotFound(format!("account `{id}` for {kind}")));
+                    }
+                }
+                if kind == SurfaceKind::ClaudeDesktop {
+                    let id = account.ok_or_else(|| Error::NotFound("a Claude Desktop account".into()))?;
+                    claude_desktop::open_account_profile(&SystemApps, paths, id)?;
+                    return Ok(None);
+                }
+                let live_claude = kind == SurfaceKind::ClaudeCli
+                    && matches!(ClaudeCode::production().current_identity(self.env), Ok(None) | Err(Error::ClaudeLoginIncomplete(_)));
+                add_account::open_sign_in(paths, kind, account, live_claude)?;
+                Ok(None)
+            }
             Action::LogOut(id) => self.log_out(&id).map(Some),
             Action::Relaunch { kind, event_id } => {
                 self.consent.set(true);
@@ -506,7 +593,7 @@ impl Job<'_> {
                 self.consent.set(false);
                 result.map(Some)
             }
-            Action::SetLoginItem(_) | Action::Quit => Ok(None), // handled on the UI thread
+            Action::OpenLogs | Action::SetLoginItem(_) | Action::Quit => Ok(None), // handled on the UI thread
         }
     }
 
@@ -524,6 +611,7 @@ fn verdict(kind: SurfaceKind, outcome: verify::Outcome) -> Result<String> {
     let said = outcome.summary(kind);
     match outcome {
         verify::Outcome::Unmanaged | verify::Outcome::Verified { .. } | verify::Outcome::Repaired { .. } => Ok(said),
+        verify::Outcome::NeedsUser { sign_in: true, .. } => Err(Error::SignInRequired(said)),
         verify::Outcome::Deferred(_) | verify::Outcome::Failed(_) | verify::Outcome::Recurring(_) | verify::Outcome::NeedsUser { .. } => Err(Error::Invalid(said)),
     }
 }
@@ -1031,6 +1119,22 @@ mod tests {
         ] {
             assert!(verdict(cli, bad).is_err());
         }
+    }
+
+    #[test]
+    fn an_incomplete_claude_login_offers_sign_in_without_exposing_the_diagnostic() {
+        let h = home();
+        let kind = SurfaceKind::ClaudeCli;
+        Config::update(&h.paths, |c| c.bind(kind, Binding::Account("a".into()))).unwrap();
+        let err = verdict(kind, verify::Outcome::NeedsUser {
+            sign_in: true,
+            detail: Error::ClaudeLoginIncomplete("missing refresh token").to_string(),
+        }).unwrap_err();
+        assert!(matches!(
+            action_failure(&h.paths, &Action::Verify(kind), &err, false),
+            Report::Failure { title, body, dialog: true, button: Some(("Sign In", Action::SignIn { kind: SurfaceKind::ClaudeCli, account: Some(id) })) }
+                if title == "Sign in to Claude CLI again" && body.contains("“A”") && !body.contains("refresh token") && id == "a"
+        ));
     }
 
     #[test]

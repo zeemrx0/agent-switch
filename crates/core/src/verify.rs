@@ -150,6 +150,7 @@ pub struct Ctx<'a> {
 pub fn heal(ctx: &Ctx, surface: &dyn Surface) -> Outcome {
     match run(ctx, surface) {
         Ok(outcome) => outcome,
+        Err(e @ Error::ClaudeLoginIncomplete(_)) => Outcome::NeedsUser { sign_in: true, detail: e.to_string() },
         Err(e) => match deferral(ctx, &e) {
             Some(why) => Outcome::Deferred(why),
             None => Outcome::Failed(e.to_string()),
@@ -285,7 +286,7 @@ fn detect(ctx: &Ctx, config: &Config, surface: &dyn Surface, account: &str) -> R
 
 /// The live login against the account. A login that names the right account but disagrees with
 /// `~/.claude.json` (`split state`) counts too.
-fn identity_drift(env: &Env, surface: &dyn Surface, account: &str) -> Result<Option<Drift>> {
+pub(crate) fn identity_drift(env: &Env, surface: &dyn Surface, account: &str) -> Result<Option<Drift>> {
     let kind = surface.kind();
     let live = surface.current_identity(env)?;
     let live_id = live.as_ref().and_then(|i| i.account_id.as_deref());

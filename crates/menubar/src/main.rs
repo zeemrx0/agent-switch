@@ -117,8 +117,9 @@ fn current_menu(paths: &Paths, watcher_running: bool, force_offer: Option<ForceO
             menu::build(&config, &state, &ctx)
         }
         (Err(e), _) | (_, Err(e)) => {
+            log_line(&format!("cannot read the menu data: {e}"));
             let ctx = Ctx { now: now_secs(), login: login_item::status(), watcher_running, force_offer, switching, desktop_profiles: Default::default(), desktop_link: false };
-            menu::error_menu(&e.to_string(), &ctx)
+            menu::error_menu(&ctx)
         }
     }
 }
@@ -233,10 +234,8 @@ struct App {
     /// True while a short-interval retry runs because a refresh was skipped with the menu open; the retry
     /// stops once a refresh runs with the menu closed.
     retrying: Arc<AtomicBool>,
-    /// The latest action result, kept in the menu because notifications may be denied.
-    /// The result of a confirmed Log out, waiting for the tray menu to close before its dialog opens. A newer
-    /// result replaces an older one.
-    pending_result: Option<(String, String)>,
+    /// An action result waiting for the menu to close before its dialog opens.
+    pending_result: Option<PendingResult>,
     /// A refused busy switch the menu can force; the menu drops it after `menu::FORCE_OFFER_SECS`.
     force_offer: Option<ForceOffer>,
     /// The switch the worker is running; the menu shows its target as current until the worker
@@ -244,6 +243,12 @@ struct App {
     switching: Option<PendingSwitch>,
     watcher_running: bool,
     counter: u64,
+}
+
+struct PendingResult {
+    title: String,
+    body: String,
+    button: Option<(&'static str, Action)>,
 }
 
 impl App {
@@ -268,8 +273,17 @@ impl App {
         if menu_is_open() {
             return;
         }
-        if let Some((title, body)) = self.pending_result.take() {
-            confirm::inform(&title, &body);
+        if let Some(PendingResult { title, body, button }) = self.pending_result.take() {
+            if let Some((label, action)) = button {
+                if confirm::ask(&title, &body, label) {
+                    match action {
+                        Action::OpenLogs => self.open_logs(),
+                        other => self.confirmed(other),
+                    }
+                }
+            } else {
+                confirm::inform(&title, &body);
+            }
         }
     }
 
@@ -331,14 +345,25 @@ impl App {
             }
             Action::SetLoginItem(on) => {
                 if let Err(why) = login_item::set(on) {
-                    self.notice("Start at login", &why);
+                    log_line(&format!("cannot change start at login: {why}"));
+                    self.notice("Could not change Start at login", "Check System Settings → General → Login Items, then try again.");
                 }
                 self.refresh();
             }
+            Action::OpenLogs => self.open_logs(),
             // The worker never sees it until the user confirms.
             Action::LogOut(id) => self.ask_to_log_out(&id),
             Action::EnableDefaultLink => self.ask_to_link_default(),
             other => self.confirmed(other),
+        }
+    }
+
+    fn open_logs(&self) {
+        let dir = self.paths.logs_dir();
+        let _ = agent_switch_core::fsutil::ensure_private_dir(&dir);
+        let opened = std::process::Command::new("/usr/bin/open").arg(dir).status();
+        if !opened.is_ok_and(|status| status.success()) {
+            confirm::inform("Could not open Logs", "In Finder, choose Go to Folder and enter ~/Library/Logs/agent-switch.");
         }
     }
 
@@ -394,15 +419,20 @@ impl App {
                 }
                 Err(e) => log_line(&format!("cannot read the config for a notification: {e}")),
             },
-            Report::Notice { title, body, dialog, failure } => {
+            Report::Notice { title, body, dialog } => {
                 self.notice(&title, &body);
-                // Notifications may be denied, and a failure the user never sees looks like a dead click.
                 if dialog {
-                    self.pending_result = Some(("Log out".into(), body));
+                    self.pending_result = Some(PendingResult { title, body, button: None });
                     self.show_pending_result();
-                } else if failure && !self.notifications_shown() {
-                    self.pending_result = Some((title, body));
+                }
+            }
+            Report::Failure { title, body, dialog, button } => {
+                // A sign-in prompt answers a click. Other failures can use a notification when available.
+                if dialog || !self.notifications_shown() {
+                    self.pending_result = Some(PendingResult { title, body, button });
                     self.show_pending_result();
+                } else {
+                    self.notice(&title, &body);
                 }
             }
             Report::Busy { kind, account, titles } => {
@@ -422,7 +452,7 @@ impl App {
                 if reason != "stopped" {
                     log_line(&format!("the watcher thread ended: {reason}"));
                     self.watcher_running = false;
-                    self.notice("agent-switch stopped watching", &reason);
+                    self.notice("Agent Switch stopped watching", "Quit and reopen Agent Switch to resume account checks.");
                     self.refresh();
                 }
             }
